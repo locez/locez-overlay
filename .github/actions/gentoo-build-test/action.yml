@@ -30,6 +30,21 @@ inputs:
     description: "Free extra runner disk space before starting container (useful for kernels/Proton)"
     required: false
     default: "auto"
+  save-failure-image:
+    description: "Optional local Docker image tag to commit on build failure (e.g. ai-repair-scene-cat-pn)"
+    required: false
+    default: ""
+
+outputs:
+  failure-image:
+    description: "Committed local Docker image tag when build failed and save-failure-image was requested"
+    value: ${{ steps.build.outputs.failure_image }}
+  tree-dir:
+    description: "Host directory holding the restored daily Gentoo Portage tree cache"
+    value: ${{ steps.cache_keys.outputs.tree_dir }}
+  binpkg-dir:
+    description: "Host directory holding the restored weekly Gentoo CI binpkg cache"
+    value: ${{ steps.cache_keys.outputs.binpkg_dir }}
 
 runs:
   using: "composite"
@@ -147,14 +162,33 @@ runs:
         fi
 
         IMAGE="$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py config-info | python3 -c 'import json, sys; print(json.load(sys.stdin)["build"]["stage3_image"])')"
+        SAVE_IMG="${{ inputs.save-failure-image }}"
+        FAILURE_IMG_OUT=""
 
         set +e
-        docker run --rm \
-          "${DOCKER_MOUNTS[@]}" \
-          "$IMAGE" \
-          bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
-        DOCKER_EXIT="${PIPESTATUS[0]}"
+        if [ -n "$SAVE_IMG" ] && [ "$MODE" = "build-test" ]; then
+          CNAME="gentoo-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${RANDOM}"
+          docker run --name "$CNAME" \
+            "${DOCKER_MOUNTS[@]}" \
+            "$IMAGE" \
+            bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
+          DOCKER_EXIT="${PIPESTATUS[0]}"
+          if [ "$DOCKER_EXIT" -ne 0 ]; then
+            if docker commit "$CNAME" "$SAVE_IMG" >/dev/null 2>&1; then
+              FAILURE_IMG_OUT="$SAVE_IMG"
+              echo "Saved failed stage3 scene image: ${SAVE_IMG}"
+            fi
+          fi
+          docker rm -f "$CNAME" >/dev/null 2>&1 || true
+        else
+          docker run --rm \
+            "${DOCKER_MOUNTS[@]}" \
+            "$IMAGE" \
+            bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
+          DOCKER_EXIT="${PIPESTATUS[0]}"
+        fi
         set -e
+        echo "failure_image=${FAILURE_IMG_OUT}" >> "$GITHUB_OUTPUT"
 
         # Sanitize ':' in Portage log filenames so actions/upload-artifact accepts them on all runners
         if [ -d "$LOG_DIR" ]; then

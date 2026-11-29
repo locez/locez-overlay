@@ -16,10 +16,15 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(AUTOBUMP_DIR) not in sys.path:
     sys.path.insert(0, str(AUTOBUMP_DIR))
 
-from engine.builder import render_container_test_script, render_health_check_script, resolve_target_atom
+from engine.builder import (
+    render_container_test_script,
+    render_health_check_script,
+    render_repair_container_entrypoint,
+    resolve_target_atom,
+)
 from engine.cli import detect_shared_smoke_dependents, detect_toml_changed_packages, resolve_package_arches
 from engine.common import bump_ebuild_copyright_year, get_local_version, version_key
-from engine.context import _select_latest_ebuild
+from engine.context import FailureContext, _select_latest_ebuild, extract_issue_failure_info
 from engine.deps import (
     DEPS_PLACEHOLDER,
     ZigZonDep,
@@ -53,7 +58,17 @@ from engine.python_compat import (
     parse_python_compat,
     parse_python_targets_desc,
 )
-from engine.repair import validate_allowed_changes
+from engine.repair import (
+    MERRY_ENV_KEYS,
+    _strip_git_extraheader,
+    build_isolated_host_env,
+    build_merry_docker_cmd,
+    collect_merry_container_env,
+    has_merry_provider_config,
+    render_repair_prompt,
+    run_ai_repair,
+    validate_allowed_changes,
+)
 from engine.retention import ebuild_forbids_zfs, ebuild_supports_zfs, must_keep_for_zfs
 from engine.schema import (
     AutomationConfig,
@@ -342,6 +357,119 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             validate_allowed_changes(["net-im/wechat/Manifest", ".github/workflows/autobump.yml"], "net-im/wechat", ("licenses/",)),
             [".github/workflows/autobump.yml"],
         )
+
+    def test_merry_container_repair_isolation_and_entrypoint(self) -> None:
+        cfg = load_config(REPO_ROOT)
+        self.assertEqual(cfg.ai_repair.timeout_seconds, 7200)
+
+        # 1. Strict allowlist: no CI/host tokens may leak into container or isolated host env
+        dirty_env = {
+            "PATH": "/usr/bin:/bin",
+            "GITHUB_TOKEN": "ghs_secret_write_token",
+            "GH_TOKEN": "ghp_secret",
+            "DISTFILES_TOKEN": "ghp_distfiles",
+            "ACTIONS_RUNTIME_TOKEN": "eyJ_actions_jwt",
+            "TELEGRAM_BOT_TOKEN": "123:tg",
+            "MERRY_MODEL": "claude-sonnet-4-5",
+            "MERRY_PROVIDER_TYPE": "anthropic",
+            "MERRY_API_KEY": "sk-ant-test",
+            "MERRY_REASONING_EFFORT": "high",
+            "MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS": "8192",
+        }
+        merry_env = collect_merry_container_env(dirty_env)
+        self.assertTrue(has_merry_provider_config(merry_env))
+        self.assertTrue(set(merry_env).issubset(set(MERRY_ENV_KEYS)))
+        for secret in ("GITHUB_TOKEN", "GH_TOKEN", "DISTFILES_TOKEN", "ACTIONS_RUNTIME_TOKEN", "TELEGRAM_BOT_TOKEN"):
+            self.assertNotIn(secret, merry_env)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            isolated = build_isolated_host_env(dirty_env, tmpdir=root)
+            for secret in ("GITHUB_TOKEN", "GH_TOKEN", "DISTFILES_TOKEN", "ACTIONS_RUNTIME_TOKEN", "TELEGRAM_BOT_TOKEN"):
+                self.assertNotIn(secret, isolated)
+            self.assertEqual(isolated["MERRY_MODEL"], "claude-sonnet-4-5")
+
+            # 2. .git/config extraheader stripping & clean restoration
+            (root / ".git").mkdir()
+            git_cfg = root / ".git" / "config"
+            orig_cfg = (
+                '[http "https://github.com/"]\n'
+                "\textraheader = AUTHORIZATION: basic dG9rZW4=\n"
+                "[core]\n\tbare = false\n"
+            )
+            git_cfg.write_text(orig_cfg, encoding="utf-8")
+            with _strip_git_extraheader(root):
+                self.assertNotIn("AUTHORIZATION", git_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(git_cfg.read_text(encoding="utf-8"), orig_cfg)
+
+            # 3. Docker narrow-mount command hides .git and mounts ONLY target pkg + licenses rw
+            merry_bin = root / "merry"
+            merry_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            prompt_file = root / "prompt.md"
+            prompt_file.write_text("fix\n", encoding="utf-8")
+            entry_file = root / "run-repair.sh"
+            entry_file.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            key_file = root / "api.key"
+            key_file.write_text("sk-file-key\n", encoding="utf-8")
+            env_with_file = {"MERRY_MODEL": "gpt-5.4", "MERRY_API_KEY_FILE": str(key_file)}
+
+            docker_cmd, _, pass_env = build_merry_docker_cmd(
+                cfg,
+                pkg="dev-python/qasync",
+                image="ai-repair-scene-dev-python-qasync",
+                merry_bin=merry_bin,
+                prompt_file=prompt_file,
+                entrypoint_file=entry_file,
+                merry_env=env_with_file,
+            )
+            joined = " ".join(docker_cmd)
+            self.assertIn(":/overlay:ro", joined)
+            self.assertIn("--tmpfs /overlay/.git:ro,size=1m", joined)
+            self.assertIn(":/overlay/dev-python/qasync:rw", joined)
+            self.assertIn(":/overlay/licenses:rw", joined)
+            self.assertIn(":/usr/local/bin/merry:ro", joined)
+            self.assertIn(":/run/secrets/merry-api.key:ro", joined)
+            self.assertEqual(pass_env["MERRY_API_KEY_FILE"], "/run/secrets/merry-api.key")
+            self.assertNotIn("GITHUB_TOKEN", joined)
+
+            # 4. Hot and cold container entrypoints are valid bash
+            for hot in (True, False):
+                script = render_repair_container_entrypoint(cfg, pkg="dev-python/qasync", hot_scene=hot)
+                self.assertIn("/usr/local/bin/merry --sandbox off --trust-workspace yes --always-approve run --events-jsonl -", script)
+                sp = root / f"entry-{hot}.sh"
+                sp.write_text(script, encoding="utf-8")
+                subprocess.run(["bash", "-n", str(sp)], check=True)
+
+            # 5. Disabled by default unless force=True
+            ctx_path = root / "ctx.json"
+            ctx = FailureContext(
+                pkg="dev-python/qasync",
+                stage="build-test",
+                local_ver="0.28.0",
+                target_ver="0.29.0",
+                summary="pytest failed",
+            )
+            ctx.write(ctx_path)
+            res = run_ai_repair(cfg, ctx_path, force=False)
+            self.assertEqual(res["status"], "disabled")
+            prompt_text = render_repair_prompt(ctx, cfg, hot_scene=True)
+            self.assertIn("dev-python/qasync", prompt_text)
+            self.assertIn("fully unattended, non-interactive CI job", prompt_text)
+            self.assertIn("do NOT exit early before closing the full fix-and-verify loop", prompt_text)
+            self.assertIn("/overlay/.github/smoke/dev-python/qasync.sh", prompt_text)
+
+        # 6. Issue body extraction for /ai-fix
+        issue_body = (
+            "@locez 0.28.0 -> 0.29.0 (build-test failed)\n\n"
+            "```\nGentoo stage3 build failed\n```\n\n"
+            "<details>\n<summary>Failure log excerpt (tail)</summary>\n\n"
+            "```text\nERROR: test_foo failed\n```\n</details>\n\n"
+            "Workflow run: https://github.com/locez/locez-overlay/actions/runs/987654321\n"
+        )
+        extracted = extract_issue_failure_info(issue_body)
+        self.assertEqual(extracted["run_id"], "987654321")
+        self.assertEqual(extracted["detail"], "Gentoo stage3 build failed")
+        self.assertEqual(extracted["log_excerpt"], "ERROR: test_foo failed")
 
     def test_select_latest_ebuild_uses_version_order(self) -> None:
         latest = _select_latest_ebuild(REPO_ROOT, "app-emulation/proton-ge-bin")

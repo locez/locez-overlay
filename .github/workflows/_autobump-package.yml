@@ -31,7 +31,7 @@ jobs:
   bump-and-verify-x64:
     name: x64 (${{ inputs.pkg }})
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 90
+    timeout-minutes: 210
     outputs:
       ready_for_arm64: ${{ steps.pr.outputs.ready_for_arm64 }}
       pr_num: ${{ steps.pr.outputs.pr_num }}
@@ -111,6 +111,7 @@ jobs:
           package: ${{ inputs.pkg }}
           log-dir: ${{ runner.temp }}/build-logs
           distdir: ${{ runner.temp }}/bump-distfiles
+          save-failure-image: ai-repair-scene-${{ inputs.slug }}
 
       - name: Publish PR and apply merge policy
         id: pr
@@ -247,13 +248,29 @@ jobs:
           pr-body: |
             AI-assisted repair candidate for `${{ inputs.pkg }}` (`${{ steps.bump.outputs.target_ver }}`).
 
+            - Containerized Gentoo `stage3` repair with read-only mount & credential isolation
             - Guardrails verified (only package files modified)
-            - `pkgcheck` & Gentoo `stage3` build/smoke test passed
+            - Clean `pkgcheck` & Gentoo `stage3` build/smoke test passed
             - **Manual review required** (AI PRs are never auto-merged)
             - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           notify-title: "AI Draft PR ready for ${{ steps.bump.outputs.target_ver }}"
           distdir: ${{ runner.temp }}/bump-distfiles
+          failure-image: ${{ steps.build_test.outputs.failure-image }}
+          tree-dir: ${{ steps.build_test.outputs.tree-dir }}
+          binpkg-dir: ${{ steps.build_test.outputs.binpkg-dir }}
           log-dir: ${{ runner.temp }}/ai-build-logs
+          merry-version: ${{ vars.MERRY_VERSION }}
+          merry-model: ${{ vars.MERRY_MODEL }}
+          merry-reasoning-effort: ${{ vars.MERRY_REASONING_EFFORT }}
+          merry-service-tier: ${{ vars.MERRY_SERVICE_TIER }}
+          merry-context-window-tokens: ${{ vars.MERRY_CONTEXT_WINDOW_TOKENS }}
+          merry-provider: ${{ vars.MERRY_PROVIDER }}
+          merry-base-url: ${{ vars.MERRY_BASE_URL }}
+          merry-provider-type: ${{ vars.MERRY_PROVIDER_TYPE }}
+          merry-provider-protocol: ${{ vars.MERRY_PROVIDER_PROTOCOL }}
+          merry-anthropic-api-version: ${{ vars.MERRY_ANTHROPIC_API_VERSION }}
+          merry-anthropic-max-output-tokens: ${{ vars.MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS }}
+          merry-api-key: ${{ secrets.MERRY_API_KEY }}
           ai-repair-cmd: ${{ secrets.AI_REPAIR_CMD }}
           ai-repair-api-key: ${{ secrets.AI_REPAIR_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}

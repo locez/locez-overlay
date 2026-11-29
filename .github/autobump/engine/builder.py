@@ -344,3 +344,49 @@ def render_health_check_script(
         "echo 'OVERLAY_HEALTH_PASSED'",
     ]
     return "\n".join(lines) + "\n"
+
+
+def render_repair_container_entrypoint(
+    cfg: AutomationConfig,
+    *,
+    pkg: str,
+    hot_scene: bool = False,
+    overlay_mount: str = "/overlay",
+    prompt_mount: str = "/repair-prompt.md",
+    merry_bin_mount: str = "/usr/local/bin/merry",
+) -> str:
+    """Render the container entrypoint script that bootstraps Gentoo (when cold) and execs Merry."""
+    if hot_scene:
+        lines = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+        ]
+    else:
+        lines = _render_portage_bootstrap(
+            cfg,
+            overlay_mount=overlay_mount,
+            log_dir="/tmp/repair-logs",
+            extra_dirs=(
+                "/var/cache/binpkgs",
+                "/var/cache/distfiles/git3-src",
+                "/etc/portage/env",
+                "/etc/portage/package.env",
+            ),
+            make_conf_lines=(
+                'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature parallel-fetch parallel-install"',
+            ),
+        )
+        lines += [
+            "NPROC=$(nproc)",
+            'echo "MAKEOPTS=\\"-j${NPROC}\\"" >> /etc/portage/make.conf',
+            f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
+            "if find /var/cache/binpkgs -name '*.gpkg.tar' -print -quit 2>/dev/null | grep -q .; then",
+            "  emaint binhost --fix >/dev/null 2>&1 || true",
+            "fi",
+        ]
+
+    lines += [
+        f"cd {shlex.quote(overlay_mount)}",
+        f"exec {shlex.quote(merry_bin_mount)} --sandbox off --trust-workspace yes --always-approve run --events-jsonl - < {shlex.quote(prompt_mount)}",
+    ]
+    return "\n".join(lines) + "\n"

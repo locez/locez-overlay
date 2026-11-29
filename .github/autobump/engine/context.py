@@ -3,12 +3,36 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .common import list_release_ebuilds
+
+_RUN_ID_RE = re.compile(r"/actions/runs/([0-9]+)\b")
+_ISSUE_DETAIL_BLOCK_RE = re.compile(r"```\n(.*?)\n```", re.S)
+_ISSUE_LOG_EXCERPT_RE = re.compile(
+    r"<summary>Failure log excerpt \(tail\)</summary>\s*```(?:text)?\n(.*?)\n```",
+    re.S,
+)
+
+
+def extract_issue_failure_info(issue_body: str) -> dict[str, str]:
+    """Extract workflow run_id, summary detail, and log excerpt from a failure GitHub Issue body."""
+    body = issue_body or ""
+    info: dict[str, str] = {}
+    run_m = _RUN_ID_RE.search(body)
+    if run_m:
+        info["run_id"] = run_m.group(1)
+    detail_m = _ISSUE_DETAIL_BLOCK_RE.search(body)
+    if detail_m:
+        info["detail"] = detail_m.group(1).strip()
+    log_m = _ISSUE_LOG_EXCERPT_RE.search(body)
+    if log_m:
+        info["log_excerpt"] = log_m.group(1).strip()
+    return info
 
 
 @dataclass
@@ -58,6 +82,7 @@ def collect_failure_context(
     summary: str,
     run_url: str = "",
     log_files: dict[str, Path] | None = None,
+    issue_body: str = "",
     max_log_chars: int = 8000,
 ) -> FailureContext:
     ebuild_path = ""
@@ -86,12 +111,20 @@ def collect_failure_context(
             text = lpath.read_text(encoding="utf-8", errors="replace")
             logs[name] = text[-max_log_chars:]
 
+    eff_summary = summary
+    if issue_body:
+        parsed = extract_issue_failure_info(issue_body)
+        if parsed.get("detail") and parsed["detail"] not in eff_summary:
+            eff_summary = f"{eff_summary}\n\n{parsed['detail']}"
+        if parsed.get("log_excerpt") and not logs:
+            logs["issue_log_excerpt"] = parsed["log_excerpt"][-max_log_chars:]
+
     return FailureContext(
         pkg=pkg,
         stage=stage,
         local_ver=local_ver,
         target_ver=target_ver,
-        summary=summary,
+        summary=eff_summary,
         run_url=run_url,
         ebuild_path=ebuild_path,
         ebuild_content=ebuild_content,

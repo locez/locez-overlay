@@ -28,11 +28,12 @@ jobs:
         github.event.comment.author_association == 'MEMBER' ||
         github.event.comment.author_association == 'COLLABORATOR'))
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: write
       pull-requests: write
       issues: write
+      actions: read
 
     steps:
       - uses: actions/checkout@v7
@@ -46,10 +47,13 @@ jobs:
       - name: Parse target package & prepare FailureContext
         id: prep
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
           set -euo pipefail
+          ORIG_RUN_ID=""
+          ISSUE_BODY_ARGS=()
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             PKG="${{ inputs.package }}"
             LOCAL_VER="unknown"
@@ -57,12 +61,14 @@ jobs:
             SUMMARY="${{ inputs.summary }}"
           else
             printf '%s' "$ISSUE_BODY" > "${{ runner.temp }}/issue-body.md"
+            ISSUE_BODY_ARGS=(--issue-body-file "${{ runner.temp }}/issue-body.md")
             META=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py parse-issue-meta \
               --title "$ISSUE_TITLE" \
               --body-file "${{ runner.temp }}/issue-body.md")
             PKG=$(echo "$META" | jq -r '.pkg // empty')
             LOCAL_VER=$(echo "$META" | jq -r '.local_ver // "unknown"')
             TARGET=$(echo "$META" | jq -r '.target_ver // empty')
+            ORIG_RUN_ID=$(echo "$META" | jq -r '.run_id // empty')
             SUMMARY="Triggered via /ai-fix on issue #${{ github.event.issue.number }}: ${ISSUE_TITLE}"
           fi
           if [ -z "$PKG" ]; then
@@ -74,6 +80,18 @@ jobs:
           echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
 
+          # Best-effort: download original failure-context artifact from the failed workflow run if still retained
+          if [ -n "$ORIG_RUN_ID" ]; then
+            mkdir -p "${{ runner.temp }}/orig-failure"
+            if gh run download "$ORIG_RUN_ID" -n "failure-context-${SLUG}" -D "${{ runner.temp }}/orig-failure" 2>/dev/null; then
+              if [ -f "${{ runner.temp }}/orig-failure/failure-context.json" ]; then
+                cp "${{ runner.temp }}/orig-failure/failure-context.json" "${{ runner.temp }}/failure-context.json"
+                echo "Restored original failure-context.json from workflow run ${ORIG_RUN_ID}."
+                exit 0
+              fi
+            fi
+          fi
+
           PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
             --pkg "$PKG" \
             --stage "manual-ai-fix" \
@@ -81,6 +99,7 @@ jobs:
             --target-ver "${TARGET:-latest}" \
             --summary "$SUMMARY" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            "${ISSUE_BODY_ARGS[@]}" \
             --out "${{ runner.temp }}/failure-context.json"
 
       - name: Run guarded AI repair, verify & open Draft PR
@@ -94,14 +113,28 @@ jobs:
           pr-body: |
             Triggered via `/ai-fix`.
 
+            - Containerized Gentoo `stage3` repair with read-only mount & credential isolation
             - File-scope guardrails passed
-            - `pkgcheck` & Gentoo `stage3` build/smoke tests passed
+            - Clean `pkgcheck` & Gentoo `stage3` build/smoke tests passed
             - **Manual review required**
             - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           notify-title: "AI Draft PR ready"
           log-dir: ${{ runner.temp }}/ai-build-logs
           issue-number: ${{ github.event_name == 'issue_comment' && github.event.issue.number || '' }}
+          force: "true"
           strict: "true"
+          merry-version: ${{ vars.MERRY_VERSION }}
+          merry-model: ${{ vars.MERRY_MODEL }}
+          merry-reasoning-effort: ${{ vars.MERRY_REASONING_EFFORT }}
+          merry-service-tier: ${{ vars.MERRY_SERVICE_TIER }}
+          merry-context-window-tokens: ${{ vars.MERRY_CONTEXT_WINDOW_TOKENS }}
+          merry-provider: ${{ vars.MERRY_PROVIDER }}
+          merry-base-url: ${{ vars.MERRY_BASE_URL }}
+          merry-provider-type: ${{ vars.MERRY_PROVIDER_TYPE }}
+          merry-provider-protocol: ${{ vars.MERRY_PROVIDER_PROTOCOL }}
+          merry-anthropic-api-version: ${{ vars.MERRY_ANTHROPIC_API_VERSION }}
+          merry-anthropic-max-output-tokens: ${{ vars.MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS }}
+          merry-api-key: ${{ secrets.MERRY_API_KEY }}
           ai-repair-cmd: ${{ secrets.AI_REPAIR_CMD }}
           ai-repair-api-key: ${{ secrets.AI_REPAIR_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}

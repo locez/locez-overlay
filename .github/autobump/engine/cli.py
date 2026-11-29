@@ -13,7 +13,7 @@ from typing import Any
 
 from .builder import render_container_test_script, render_health_check_script, resolve_target_atom
 from .common import detect_ebuild_arches, get_local_version
-from .context import collect_failure_context
+from .context import collect_failure_context, extract_issue_failure_info
 from .deps import DepsOptions, build_deps_for_package, resolve_packages_deps
 from .detect import detect_updates
 from .git_pr import merge_pr, publish_pr
@@ -267,6 +267,9 @@ def _cmd_package_arches(cfg: AutomationConfig, args: argparse.Namespace) -> int:
 
 def _cmd_collect_context(cfg: AutomationConfig, args: argparse.Namespace) -> int:
     log_map = {k: Path(v) for item in args.log if "=" in item for k, v in [item.split("=", 1)]}
+    issue_body = ""
+    if args.issue_body_file and Path(args.issue_body_file).is_file():
+        issue_body = Path(args.issue_body_file).read_text(encoding="utf-8", errors="replace")
     ctx = collect_failure_context(
         repo_root=cfg.repo_root,
         pkg=args.pkg,
@@ -276,6 +279,7 @@ def _cmd_collect_context(cfg: AutomationConfig, args: argparse.Namespace) -> int
         summary=args.summary,
         run_url=args.run_url,
         log_files=log_map,
+        issue_body=issue_body,
     )
     ctx.write(Path(args.out))
     print(f"Wrote FailureContext to {args.out}")
@@ -309,6 +313,9 @@ def _cmd_parse_issue_meta(cfg: AutomationConfig, args: argparse.Namespace) -> in
     if args.body_file and Path(args.body_file).is_file():
         body = Path(args.body_file).read_text(encoding="utf-8", errors="replace")
     meta = parse_issue_meta(body, title=args.title, label=cfg.notify.github_label)
+    info = extract_issue_failure_info(body)
+    if info.get("run_id") and "run_id" not in meta:
+        meta["run_id"] = info["run_id"]
     _emit(meta)
     return 0
 
@@ -319,7 +326,20 @@ def _cmd_close_issue(cfg: AutomationConfig, args: argparse.Namespace) -> int:
 
 
 def _cmd_ai_repair(cfg: AutomationConfig, args: argparse.Namespace) -> int:
-    res = run_ai_repair(cfg, Path(args.context), command_override=args.command)
+    res = run_ai_repair(
+        cfg,
+        Path(args.context),
+        command_override=args.command,
+        force=args.force,
+        container_image=args.container_image,
+        hot_scene=args.hot_scene,
+        merry_bin=Path(args.merry_bin) if args.merry_bin else None,
+        tree_dir=Path(args.tree_dir) if args.tree_dir else None,
+        binpkg_dir=Path(args.binpkg_dir) if args.binpkg_dir else None,
+        distdir=Path(args.distdir) if args.distdir else None,
+        trace_file=Path(args.trace_out) if args.trace_out else None,
+        timeout_seconds=args.timeout_seconds,
+    )
     _emit(res, args.result_file)
     return 0 if res["status"] in ("patched", "disabled", "no_changes") else 1
 
@@ -461,6 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--summary", required=True)
     p.add_argument("--run-url", default="")
     p.add_argument("--log", action="append", default=[], help="name=path log files to attach")
+    p.add_argument("--issue-body-file", default="", help="Optional GitHub Issue body markdown to extract summary/log excerpts")
     p.add_argument("--out", required=True)
     p.set_defaults(func=_cmd_collect_context)
 
@@ -489,9 +510,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--comment", required=True)
     p.set_defaults(func=_cmd_close_issue)
 
-    p = sub.add_parser("ai-repair", help="Run pluggable AI repair runner with file-scope guardrails")
+    p = sub.add_parser("ai-repair", help="Run pluggable or containerized Merry AI repair with file-scope & credential guardrails")
     p.add_argument("--context", required=True, help="Path to FailureContext JSON")
-    p.add_argument("--command", default="", help="Optional command template override")
+    p.add_argument("--command", default="", help="Optional custom host command template override")
+    p.add_argument("--force", action="store_true", help="Run even when [ai_repair].enabled is false (e.g. manual /ai-fix)")
+    p.add_argument("--container-image", default="", help="Gentoo stage3 image (hot snapshot or clean stage3) for containerized Merry repair")
+    p.add_argument("--hot-scene", action="store_true", help="Container image is a committed failed stage3 build snapshot")
+    p.add_argument("--merry-bin", default="", help="Path to static Merry binary to bind-mount into the repair container")
+    p.add_argument("--tree-dir", default="", help="Optional cached Gentoo Portage tree directory")
+    p.add_argument("--binpkg-dir", default="", help="Optional cached CI binpkg directory")
+    p.add_argument("--distdir", default="", help="Optional pre-fetched distfiles directory")
+    p.add_argument("--trace-out", default="", help="Output path for JSONL trajectory log")
+    p.add_argument("--timeout-seconds", type=int, default=None, help="Override ai_repair.timeout_seconds")
     p.add_argument("--result-file")
     p.set_defaults(func=_cmd_ai_repair)
 

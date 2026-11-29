@@ -28,13 +28,14 @@ telegram = true
 telegram_events = ["failed", "ai_draft_pr", "zfs_unlocked", "health_alert"]
 
 [ai_repair]
-# Set enabled = true (or pass AI_REPAIR_CMD secret in CI) once your agent CLI (e.g. merry) is ready.
+# false = manual `/ai-fix` triggers only; set true to also run automatically on bump/compat failures.
 enabled = false
 mode = "draft-pr"
 max_attempts = 1
+timeout_seconds = 7200
 allowed_extra_paths = ["licenses/"]
-# Command template receives: {context_file}, {pkg}, {repo_root}
-# Override via repository secret AI_REPAIR_CMD if needed.
+# Optional custom command override (leave empty to use the built-in stage3-container Merry runner).
+# Command template receives: {context_file}, {prompt_file}, {pkg}, {repo_root}, {trace_file}
 command = ""
 
 [health]

@@ -74,6 +74,7 @@ class AIRepairConfig:
     enabled: bool = False
     mode: str = "draft-pr"
     max_attempts: int = 1
+    timeout_seconds: int = 7200
     allowed_extra_paths: tuple[str, ...] = ("licenses/",)
     command: str = ""
 
@@ -275,10 +276,14 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
     )
 
     ai = raw.get("ai_repair", {})
+    ai_timeout = int(ai.get("timeout_seconds", AIRepairConfig.timeout_seconds))
+    if ai_timeout < 30:
+        raise ConfigError(f"ai_repair.timeout_seconds must be >= 30, got {ai_timeout}")
     ai_repair = AIRepairConfig(
         enabled=bool(ai.get("enabled", False)),
         mode=ai.get("mode", "draft-pr"),
         max_attempts=int(ai.get("max_attempts", 1)),
+        timeout_seconds=ai_timeout,
         allowed_extra_paths=tuple(ai.get("allowed_extra_paths", ("licenses/",))),
         command=ai.get("command", ""),
     )
