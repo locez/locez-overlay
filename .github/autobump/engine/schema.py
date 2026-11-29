@@ -227,6 +227,12 @@ def _parse_strategy_spec(pkg: str, raw: Any) -> tuple[str, dict[str, Any]]:
             raise ConfigError(f"{pkg}: strategy.preserve_dists must be a list of filename globs")
         if "deps" in opts and not isinstance(opts["deps"], list | tuple):
             raise ConfigError(f"{pkg}: strategy.deps must be a list of dependency names")
+        if "submodules" in opts:
+            subs = opts["submodules"]
+            if not isinstance(subs, bool) and (
+                not isinstance(subs, list | tuple) or not all(isinstance(s, str) and s.strip() for s in subs)
+            ):
+                raise ConfigError(f"{pkg}: strategy.submodules must be a boolean or list of submodule paths")
         if "zig" in opts:
             zcfg = opts["zig"]
             if not isinstance(zcfg, dict):

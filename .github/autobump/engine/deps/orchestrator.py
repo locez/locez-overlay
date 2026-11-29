@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -35,28 +35,50 @@ from .common import (
 )
 from .go import build_go_deps_tarball
 from .rust import stage_rust_deps
+from .submodules import infer_git_source_from_archive_url, stage_git_submodules
 from .zig import stage_zig_deps
 
 _EBUILD_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
-def deps_options_from_spec(spec: PackageSpec | None) -> DepsOptions:
+def _parse_submodules_opt(raw: Any) -> tuple[str, ...]:
+    if raw is True:
+        return ("*",)
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(p).strip("/") for p in raw if str(p).strip("/"))
+    return ()
+
+
+def deps_options_from_spec(spec: PackageSpec | None, *, src_url: str = "") -> DepsOptions:
     if spec is None:
         return DepsOptions()
     opts = spec.strategy_opts
+    submodules = _parse_submodules_opt(opts.get("submodules"))
+    git_repo_url, git_ref = infer_git_source_from_archive_url(src_url) if src_url else ("", "")
     if spec.strategy == "go-vendor":
-        return DepsOptions(go_build_target=str(opts.get("build_target", ".")) or ".")
+        return DepsOptions(
+            go_build_target=str(opts.get("build_target", ".")) or ".",
+            git_submodules=submodules,
+            git_repo_url=git_repo_url,
+            git_ref=git_ref,
+        )
     if spec.strategy in ("rust-vendor", "rust-crates"):
         zig_cfg = opts.get("zig") if isinstance(opts.get("zig"), dict) else {}
         return DepsOptions(
             cargo_manifest_dir=str(opts.get("manifest_dir", "")),
             zig_manifest_dir=str(zig_cfg.get("manifest_dir", "")),
             zig_deps=tuple(str(d) for d in zig_cfg.get("deps", ())),
+            git_submodules=submodules,
+            git_repo_url=git_repo_url,
+            git_ref=git_ref,
         )
     if spec.strategy == "zig-vendor":
         return DepsOptions(
             zig_manifest_dir=str(opts.get("manifest_dir", "")),
             zig_deps=tuple(str(d) for d in opts.get("deps", ())),
+            git_submodules=submodules,
+            git_repo_url=git_repo_url,
+            git_ref=git_ref,
         )
     return DepsOptions()
 
@@ -76,8 +98,18 @@ def _build_deps_archive(
     if kind == "rust":
         with tempfile.TemporaryDirectory(prefix="deps-stage-rust-") as tmp:
             stage = Path(tmp)
+            members: list[str] = []
+            if options.git_submodules:
+                sub_out = stage_git_submodules(
+                    src_root,
+                    stage,
+                    repo_url=options.git_repo_url,
+                    git_ref=options.git_ref,
+                    submodule_paths=options.git_submodules,
+                )
+                members.extend(sub_out.members)
             rust_out = stage_rust_deps(src_root, stage, manifest_dir=options.cargo_manifest_dir)
-            members = list(rust_out.members)
+            members.extend(rust_out.members)
             if options.zig_manifest_dir:
                 zig_out = stage_zig_deps(
                     src_root,
@@ -97,13 +129,24 @@ def _build_deps_archive(
     if kind == "zig":
         with tempfile.TemporaryDirectory(prefix="deps-stage-zig-") as tmp:
             stage = Path(tmp)
+            members = []
+            if options.git_submodules:
+                sub_out = stage_git_submodules(
+                    src_root,
+                    stage,
+                    repo_url=options.git_repo_url,
+                    git_ref=options.git_ref,
+                    submodule_paths=options.git_submodules,
+                )
+                members.extend(sub_out.members)
             zig_out = stage_zig_deps(
                 src_root,
                 stage,
                 manifest_dir=options.zig_manifest_dir,
                 zig_deps=options.zig_deps,
             )
-            pack_deterministic_tar_xz(stage, zig_out.members, out_tar)
+            members.extend(zig_out.members)
+            pack_deterministic_tar_xz(stage, members, out_tar)
             return DepsBuildMeta(
                 kind="zig",
                 min_toolchain_ver=zig_out.min_toolchain_ver,
@@ -306,6 +349,15 @@ def build_deps_for_package(
         out_dir.mkdir(parents=True, exist_ok=True)
         out_tar = out_dir / deps_dist
 
+        opts = options or DepsOptions()
+        if opts.git_submodules and (not opts.git_repo_url or not opts.git_ref):
+            inferred_repo, inferred_ref = infer_git_source_from_archive_url(src_url)
+            opts = replace(
+                opts,
+                git_repo_url=opts.git_repo_url or inferred_repo,
+                git_ref=opts.git_ref or inferred_ref,
+            )
+
         res = ensure_deps_tarball(
             pkg=pkg,
             ver=ver,
@@ -315,7 +367,7 @@ def build_deps_for_package(
             distfiles_repo=distfiles_repo,
             overlay_repo=overlay_repo,
             upload=upload,
-            options=options,
+            options=opts,
         )
         return {
             **asdict(res),
@@ -459,7 +511,7 @@ def _resolve_single_package_deps(
             distfiles_repo=distfiles_repo,
             overlay_repo=overlay_repo,
             upload=upload,
-            options=deps_options_from_spec(spec),
+            options=deps_options_from_spec(spec, src_url=src_url),
         )
 
         new_eb_text = rewrite_ebuild_deps_metadata(

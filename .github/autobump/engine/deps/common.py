@@ -30,6 +30,9 @@ class DepsOptions:
     cargo_manifest_dir: str = ""
     zig_manifest_dir: str = ""
     zig_deps: tuple[str, ...] = ()
+    git_submodules: tuple[str, ...] = ()
+    git_repo_url: str = ""
+    git_ref: str = ""
 
 
 @dataclass(frozen=True)

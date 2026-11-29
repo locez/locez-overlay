@@ -45,6 +45,7 @@ from .orchestrator import (
     upload_deps_release,
 )
 from .rust import build_rust_deps_tarball, extract_rust_git_sources, stage_rust_deps
+from .submodules import infer_git_source_from_archive_url, parse_gitmodules, stage_git_submodules
 from .zig import ZigZonDep, build_zig_deps_tarball, parse_zig_zon, stage_zig_deps, vendor_zig_deps
 
 __all__ = [
@@ -71,12 +72,15 @@ __all__ = [
     "ensure_deps_tarball",
     "extract_rust_git_sources",
     "extract_single_src_root",
+    "infer_git_source_from_archive_url",
     "pack_deterministic_tar_xz",
+    "parse_gitmodules",
     "parse_primary_src_uri",
     "parse_zig_zon",
     "release_asset_exists",
     "resolve_packages_deps",
     "rewrite_ebuild_deps_metadata",
+    "stage_git_submodules",
     "stage_rust_deps",
     "stage_zig_deps",
     "upload_deps_release",

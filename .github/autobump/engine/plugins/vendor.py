@@ -93,7 +93,7 @@ def bump_vendor_package(ctx: BumpContext, *, kind: DepsKind) -> None:
         distfiles_repo=distfiles_repo,
         overlay_repo=overlay_repo,
         upload=ctx.upload_vendor,
-        options=deps_options_from_spec(spec),
+        options=deps_options_from_spec(spec, src_url=src_url),
     )
 
     eb_text = bump_ebuild_copyright_year(

@@ -345,6 +345,7 @@ def _cmd_ai_repair(cfg: AutomationConfig, args: argparse.Namespace) -> int:
 
 def _cmd_build_deps(cfg: AutomationConfig, args: argparse.Namespace) -> int:
     zig_deps = tuple(d.strip() for d in (args.zig_deps or "").split(",") if d.strip())
+    git_submodules = tuple(s.strip("/") for s in (args.git_submodules or "").split(",") if s.strip("/"))
     res = build_deps_for_package(
         cfg,
         pkg=args.pkg,
@@ -358,6 +359,7 @@ def _cmd_build_deps(cfg: AutomationConfig, args: argparse.Namespace) -> int:
             cargo_manifest_dir=args.cargo_manifest_dir,
             zig_manifest_dir=args.zig_manifest_dir,
             zig_deps=zig_deps,
+            git_submodules=git_submodules,
         ),
     )
     _emit(res, args.result_file)
@@ -534,6 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cargo-manifest-dir", default="", help="Subdirectory containing Cargo.toml if not repo root")
     p.add_argument("--zig-manifest-dir", default="", help="Subdirectory containing build.zig.zon (for zig or hybrid rust+zig)")
     p.add_argument("--zig-deps", default="", help="Optional comma-separated lazy Zig dependency names to include")
+    p.add_argument("--git-submodules", default="", help="Optional comma-separated git submodule paths (or '*' for all) to bundle")
     p.add_argument("--upload", action="store_true", help="Upload tarball to overlay.distfiles_repo GitHub Release")
     p.add_argument("--result-file")
     p.set_defaults(func=_cmd_build_deps)

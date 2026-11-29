@@ -38,9 +38,12 @@ from engine.deps import (
     detect_deps_kind,
     ebuild_needs_deps_resolution,
     extract_rust_git_sources,
+    infer_git_source_from_archive_url,
+    parse_gitmodules,
     parse_primary_src_uri,
     parse_zig_zon,
     rewrite_ebuild_deps_metadata,
+    stage_git_submodules,
     vendor_zig_deps,
 )
 from engine.detect import filter_throttled_updates
@@ -1083,6 +1086,102 @@ build = { mode = "emerge-full" }
             self.assertIs(STRATEGIES["go-vendor"], bump_go_vendor)
             self.assertIs(STRATEGIES["rust-vendor"], bump_rust_vendor)
             self.assertIs(STRATEGIES["zig-vendor"], bump_zig_vendor)
+
+    def test_git_submodule_parsing_and_staging(self) -> None:
+        gm = """
+        # comment
+        [submodule "vendor/ghostty"]
+        \tpath = vendor/ghostty
+        \turl = https://github.com/ghostty-org/ghostty
+        \tshallow = true
+        [submodule "third_party/helper"]
+        \tpath = third_party/helper
+        \turl = ../helper.git
+        """
+        self.assertEqual(
+            parse_gitmodules(gm),
+            [
+                ("vendor/ghostty", "https://github.com/ghostty-org/ghostty"),
+                ("third_party/helper", "../helper.git"),
+            ],
+        )
+        self.assertEqual(
+            infer_git_source_from_archive_url(
+                "https://github.com/owner/repo/archive/refs/tags/v0.1.22.tar.gz"
+            ),
+            ("https://github.com/owner/repo.git", "refs/tags/v0.1.22"),
+        )
+        self.assertEqual(
+            infer_git_source_from_archive_url(
+                "https://gitlab.example.com/grp/proj/-/archive/v1.2.3/proj-v1.2.3.tar.gz"
+            ),
+            ("https://gitlab.example.com/grp/proj.git", "refs/tags/v1.2.3"),
+        )
+        spec = PackageSpec(
+            pkg="app-misc/demo",
+            strategy="rust-vendor",
+            strategy_opts={"submodules": ["vendor/sub"], "zig": {"manifest_dir": "vendor/sub"}},
+        )
+        opts = deps_options_from_spec(
+            spec,
+            src_url="https://github.com/owner/demo/archive/refs/tags/v1.0.0.tar.gz",
+        )
+        self.assertEqual(opts.git_submodules, ("vendor/sub",))
+        self.assertEqual(opts.git_repo_url, "https://github.com/owner/demo.git")
+        self.assertEqual(opts.git_ref, "refs/tags/v1.0.0")
+        with self.assertRaises(ConfigError):
+            _parse_strategy_spec("app-misc/demo", {"type": "rust-vendor", "submodules": "bad"})
+
+        # End-to-end local git repo + submodule staging check (offline)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            }
+            sub_repo = root / "sub-origin"
+            sub_repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=sub_repo, check=True)
+            (sub_repo / "lib.txt").write_text("from-submodule\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=sub_repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init sub"], cwd=sub_repo, env=env, check=True)
+
+            main_repo = root / "main-origin"
+            main_repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=main_repo, check=True)
+            subprocess.run(
+                ["git", "-c", "protocol.file.allow=always", "submodule", "-q", "add", str(sub_repo), "vendor/sub"],
+                cwd=main_repo,
+                env=env,
+                check=True,
+            )
+            subprocess.run(["git", "commit", "-q", "-m", "add sub"], cwd=main_repo, env=env, check=True)
+            subprocess.run(["git", "tag", "v1.0.0"], cwd=main_repo, check=True)
+
+            src_root = root / "unpack" / "demo-1.0.0"
+            (src_root / "vendor" / "sub").mkdir(parents=True)
+            (src_root / ".gitmodules").write_text(
+                f'[submodule "vendor/sub"]\n\tpath = vendor/sub\n\turl = {sub_repo}\n',
+                encoding="utf-8",
+            )
+            stage = root / "stage"
+            stage.mkdir()
+            out = stage_git_submodules(
+                src_root,
+                stage,
+                repo_url=str(main_repo),
+                git_ref="refs/tags/v1.0.0",
+                submodule_paths=("vendor/sub",),
+            )
+            self.assertEqual(out.members, ("demo-1.0.0/vendor/sub",))
+            self.assertEqual((src_root / "vendor" / "sub" / "lib.txt").read_text(encoding="utf-8"), "from-submodule\n")
+            self.assertEqual(
+                (stage / "demo-1.0.0" / "vendor" / "sub" / "lib.txt").read_text(encoding="utf-8"),
+                "from-submodule\n",
+            )
 
 
 if __name__ == "__main__":
