@@ -15,7 +15,7 @@ from ..common import (
     write_manifest,
 )
 from ..deps import extract_single_src_root
-from ..retention import prune_keep_latest
+from ..retention import apply_retention
 from .base import BumpContext
 from .vendor import bump_vendor_package, resolve_upstream_src
 
@@ -62,8 +62,7 @@ def bump_rust_crates(ctx: BumpContext) -> None:
     shutil.copy2(old_eb, new_eb)
     run(["pycargoebuild", "-i", str(new_eb), str(manifest_root)])
 
-    keep_count = spec.retention.count if spec.retention.type == "keep-latest" else 1
-    prune_keep_latest(ctx.repo_root, spec.pkg, keep_count, {}, lambda _v: [])
+    apply_retention(ctx.repo_root, spec.pkg, spec.retention, {}, lambda _v: [])
 
     if shutil.which("pkgdev"):
         run(["pkgdev", "manifest", spec.pkg], cwd=ctx.repo_root)

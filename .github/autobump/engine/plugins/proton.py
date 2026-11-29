@@ -15,7 +15,7 @@ from ..common import (
     run,
     write_manifest,
 )
-from ..retention import prune_keep_latest
+from ..retention import apply_retention
 from .base import BumpContext
 
 
@@ -40,10 +40,10 @@ def bump_proton_ge(ctx: BumpContext) -> None:
     entries = parse_manifest(pdir / "Manifest")
     entries[distname] = dist_manifest_line(distname, dl)
 
-    prune_keep_latest(
+    apply_retention(
         ctx.repo_root,
         ctx.spec.pkg,
-        ctx.spec.retention.count,
+        ctx.spec.retention,
         entries,
         lambda v: [
             f"GE-Proton{v.replace('.', '-')}.tar.gz",
@@ -93,10 +93,10 @@ def bump_dwproton(ctx: BumpContext) -> None:
     entries = parse_manifest(pdir / "Manifest")
     entries[distname] = dist_manifest_line(distname, dl)
 
-    prune_keep_latest(
+    apply_retention(
         ctx.repo_root,
         ctx.spec.pkg,
-        ctx.spec.retention.count,
+        ctx.spec.retention,
         entries,
         lambda v: [f"dwproton-{v.replace('_p', '-')}-x86_64.tar.xz"],
     )

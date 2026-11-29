@@ -16,7 +16,7 @@ from .common import detect_ebuild_arches, get_local_version
 from .context import collect_failure_context
 from .deps import DepsOptions, build_deps_for_package, resolve_packages_deps
 from .detect import detect_updates
-from .notify import close_github_failure_issue, extract_log_excerpt, notify_event
+from .notify import close_github_failure_issue, extract_log_excerpt, notify_event, parse_issue_meta
 from .plugins import bump_package
 from .python_compat import apply_python_compat_sync, scan_python_compat_updates
 from .repair import run_ai_repair
@@ -152,6 +152,24 @@ def detect_toml_changed_packages(old_toml_text: str, new_toml_text: str) -> set[
     return changed
 
 
+def detect_shared_smoke_dependents(repo_root: Path, shared_helpers: set[str]) -> set[str]:
+    """Return package atoms whose .github/smoke/<cat>/<pn>.sh references any changed _shared helper."""
+    if not shared_helpers:
+        return set()
+    smoke_root = repo_root / ".github" / "smoke"
+    if not smoke_root.is_dir():
+        return set()
+    dependents: set[str] = set()
+    for script in smoke_root.glob("*/*.sh"):
+        cat = script.parent.name
+        if cat.startswith("_"):
+            continue
+        text = script.read_text(encoding="utf-8", errors="replace")
+        if any(helper in text for helper in shared_helpers):
+            dependents.add(f"{cat}/{script.stem}")
+    return dependents
+
+
 def _git_changed_packages(repo_root: Path, base: str, *, only_configured: set[str] | None = None) -> list[str]:
     res = subprocess.run(
         ["git", "diff", "--name-only", f"{base}...HEAD"],
@@ -162,6 +180,7 @@ def _git_changed_packages(repo_root: Path, base: str, *, only_configured: set[st
     )
     found: set[str] = set()
     toml_changed = False
+    shared_smoke_changed: set[str] = set()
     for line in res.stdout.splitlines():
         rel = line.strip()
         if not rel:
@@ -170,6 +189,10 @@ def _git_changed_packages(repo_root: Path, base: str, *, only_configured: set[st
             toml_changed = True
             continue
         parts = rel.split("/")
+        # Map .github/smoke/_shared/<helper> -> dependent packages
+        if len(parts) >= 4 and parts[0] == ".github" and parts[1] == "smoke" and parts[2] == "_shared":
+            shared_smoke_changed.add(parts[-1])
+            continue
         # Map .github/smoke/<cat>/<pn>.sh -> <cat>/<pn>
         if len(parts) == 4 and parts[0] == ".github" and parts[1] == "smoke" and parts[3].endswith(".sh"):
             candidate = f"{parts[2]}/{parts[3][:-3]}"
@@ -184,6 +207,10 @@ def _git_changed_packages(repo_root: Path, base: str, *, only_configured: set[st
                 found.add(candidate)
         elif (repo_root / parts[0] / parts[1]).is_dir():
             found.add(candidate)
+
+    for pkg in detect_shared_smoke_dependents(repo_root, shared_smoke_changed):
+        if only_configured is None or pkg in only_configured:
+            found.add(pkg)
 
     if toml_changed and (repo_root / "metadata" / "autobump.toml").is_file():
         old_proc = subprocess.run(
@@ -268,8 +295,20 @@ def _cmd_notify(cfg: AutomationConfig, args: argparse.Namespace) -> int:
         log_excerpt=log_excerpt,
         run_url=args.run_url,
         pr_url=args.pr_url,
+        local_ver=args.local_ver,
+        target_ver=args.target_ver,
+        stage=args.stage,
     )
     _emit(res)
+    return 0
+
+
+def _cmd_parse_issue_meta(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    body = args.body
+    if args.body_file and Path(args.body_file).is_file():
+        body = Path(args.body_file).read_text(encoding="utf-8", errors="replace")
+    meta = parse_issue_meta(body, title=args.title, label=cfg.notify.github_label)
+    _emit(meta)
     return 0
 
 
@@ -394,7 +433,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-file", action="append", default=[], help="Candidate log file(s) to attach tail excerpt to GitHub Issue")
     p.add_argument("--run-url", default="")
     p.add_argument("--pr-url", default="")
+    p.add_argument("--local-ver", default="")
+    p.add_argument("--target-ver", default="")
+    p.add_argument("--stage", default="")
     p.set_defaults(func=_cmd_notify)
+
+    p = sub.add_parser("parse-issue-meta", help="Extract structured metadata from a GitHub Issue body/title")
+    p.add_argument("--title", default="")
+    p.add_argument("--body", default="")
+    p.add_argument("--body-file", default="")
+    p.set_defaults(func=_cmd_parse_issue_meta)
 
     p = sub.add_parser("close-issue", help="Close open failure issue for a package")
     p.add_argument("--pkg", required=True)

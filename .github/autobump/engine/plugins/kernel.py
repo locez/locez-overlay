@@ -23,7 +23,51 @@ from ..common import (
     write_manifest,
 )
 from ..retention import ebuild_forbids_zfs, must_keep_for_zfs
+from ..schema import AutomationConfig
 from .base import BumpContext
+
+
+def get_cachyos_local_version(repo_root: Path, pkg: str) -> str | None:
+    """Extract '<pv>-<CACHYOS_RELEASE>' from the latest cachyos-sources ebuild."""
+    ebuilds = list_release_ebuilds(repo_root, pkg)
+    if not ebuilds:
+        return None
+    ver, eb = ebuilds[-1]
+    base_ver = re.sub(r"-r[0-9]+$", "", ver)
+    m = re.search(r'^CACHYOS_RELEASE="([^"]+)"', eb.read_text(encoding="utf-8"), re.M)
+    rel = m.group(1) if m else "1"
+    return f"{base_ver}-{rel}"
+
+
+def check_zfs_unlock_alerts(
+    cfg: AutomationConfig,
+    guarded_pkgs: list[str],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Check whether Gentoo stable sys-fs/zfs now covers any !zfs kernel series."""
+    alerts: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+    if not guarded_pkgs:
+        return alerts, errors
+    try:
+        zfs_ver, zfs_max = get_gentoo_stable_zfs_info()
+        for kpkg in guarded_pkgs:
+            for ver, eb in list_release_ebuilds(cfg.repo_root, kpkg):
+                series = ".".join(ver.split(".")[:2])
+                if ebuild_forbids_zfs(eb.read_text(encoding="utf-8")) and version_key(series) <= version_key(zfs_max):
+                    alerts.append(
+                        {
+                            "pkg": kpkg,
+                            "zfs_ver": zfs_ver,
+                            "zfs_max": zfs_max,
+                            "message": (
+                                f"Gentoo stable sys-fs/zfs-{zfs_ver} now declares MODULES_KERNEL_MAX={zfs_max}, "
+                                f"which covers {kpkg}-{ver}. You can now unlock USE=zfs on the {series} series."
+                            ),
+                        }
+                    )
+    except Exception as exc:
+        errors.append({"pkg": "sys-fs/zfs-check", "error": str(exc)})
+    return alerts, errors
 
 
 def get_gentoo_genpatches_ver(kernel_ver: str) -> str | None:

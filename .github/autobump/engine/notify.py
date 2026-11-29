@@ -16,6 +16,73 @@ from .common import USER_AGENT, run
 from .schema import AutomationConfig
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ISSUE_META_RE = re.compile(r"<!--\s*autobump-meta:\s*(\{.*?\})\s*-->", re.S)
+
+
+def format_issue_meta(meta: dict[str, str]) -> str:
+    """Serialize structured machine-readable metadata embedded in a GitHub Issue body."""
+    cleaned = {k: str(v) for k, v in sorted(meta.items()) if v}
+    return f"<!-- autobump-meta: {json.dumps(cleaned, ensure_ascii=False, separators=(',', ':'))} -->"
+
+
+def parse_issue_meta(body: str, *, title: str = "", label: str = "") -> dict[str, str]:
+    """Extract structured issue metadata, with legacy title regex fallback for older issues."""
+    m = _ISSUE_META_RE.search(body or "")
+    if m:
+        try:
+            data = json.loads(m.group(1))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items() if v is not None}
+        except json.JSONDecodeError:
+            pass
+
+    parsed: dict[str, str] = {}
+    if title:
+        # Legacy title format: "[<label>] <cat>/<pn>: <local_ver> -> <target_ver> (<stage> failed)"
+        pkg_m = re.match(r"^\[([^\]]+)\]\s+([a-z0-9_-]+/[a-zA-Z0-9_+-]+)(?::|\s|$)", title)
+        if pkg_m and (not label or pkg_m.group(1) == label):
+            parsed["pkg"] = pkg_m.group(2)
+        ver_m = re.search(r"->\s+([^\s(]+)", title)
+        if ver_m:
+            parsed["target_ver"] = ver_m.group(1)
+    return parsed
+
+
+def fetch_open_failure_issues(cfg: AutomationConfig) -> list[dict[str, str]]:
+    """Fetch open failure issues (title + body) for throttling or inspection."""
+    repo = cfg.overlay.repository
+    label = cfg.notify.github_label
+    if not repo or not cfg.notify.github_issue:
+        return []
+    res = run(
+        [
+            "gh",
+            "issue",
+            "list",
+            "-R",
+            repo,
+            "--state",
+            "open",
+            "--label",
+            label,
+            "--limit",
+            "100",
+            "--json",
+            "title,body",
+        ],
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    try:
+        items = json.loads(res.stdout)
+        return [
+            {"title": str(item.get("title", "")), "body": str(item.get("body", ""))}
+            for item in items
+            if isinstance(item, dict)
+        ]
+    except json.JSONDecodeError:
+        return []
 
 
 def extract_log_excerpt(log_paths: list[Path], *, max_lines: int = 45, max_chars: int = 3500) -> str:
@@ -198,6 +265,9 @@ def notify_event(
     log_excerpt: str = "",
     run_url: str = "",
     pr_url: str = "",
+    local_ver: str = "",
+    target_ver: str = "",
+    stage: str = "",
 ) -> dict[str, Any]:
     """Dispatch event to configured channels (GitHub Issue + Telegram)."""
     out: dict[str, Any] = {"event": event, "pkg": pkg, "github": None, "telegram": False}
@@ -220,6 +290,14 @@ def notify_event(
             gh_body += f"Workflow run: {run_url}\n"
         if event == "failed":
             gh_body += "\n_Comment `/ai-fix` to trigger an AI repair Draft PR attempt._\n"
+        meta = {
+            "event": event,
+            "pkg": pkg,
+            "local_ver": local_ver,
+            "target_ver": target_ver,
+            "stage": stage,
+        }
+        gh_body += f"\n{format_issue_meta(meta)}\n"
         out["github"] = upsert_github_failure_issue(cfg, pkg=pkg, title=gh_title, body=gh_body)
         if out["github"].get("url"):
             link = out["github"]["url"]

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from .common import list_release_ebuilds, version_key
+from .schema import RetentionSpec
 
 
 def ebuild_forbids_zfs(eb_text: str) -> bool:
@@ -55,3 +56,15 @@ def prune_keep_latest(
         old_eb.unlink()
         for distname in dist_candidates_fn(old_ver):
             entries.pop(distname, None)
+
+
+def apply_retention(
+    repo_root: Path,
+    pkg: str,
+    retention: RetentionSpec,
+    entries: dict[str, str],
+    dist_candidates_fn: Callable[[str], list[str]],
+) -> None:
+    """Apply declarative RetentionSpec ('replace' or 'keep-latest') uniformly across plugins."""
+    keep_count = retention.count if retention.type == "keep-latest" else 1
+    prune_keep_latest(repo_root, pkg, keep_count, entries, dist_candidates_fn)

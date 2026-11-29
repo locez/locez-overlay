@@ -9,10 +9,19 @@ import re
 import shutil
 import subprocess
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 USER_AGENT = "gentoo-overlay-autobump/2.0"
+
+LocalVersionHook = Callable[[Path, str], str | None]
+_LOCAL_VERSION_HOOKS: dict[str, LocalVersionHook] = {}
+
+
+def register_local_version_hook(strategy: str, hook: LocalVersionHook) -> None:
+    """Register a strategy-specific local version extractor without coupling common.py to plugins."""
+    _LOCAL_VERSION_HOOKS[strategy] = hook
 
 
 class BumpError(Exception):
@@ -193,17 +202,19 @@ def list_release_ebuilds(repo_root: Path, pkg: str) -> list[tuple[str, Path]]:
     return result
 
 
-def get_local_version(repo_root: Path, pkg: str, strategy: str = "") -> str | None:
+def default_local_version(repo_root: Path, pkg: str) -> str | None:
     ebuilds = list_release_ebuilds(repo_root, pkg)
     if not ebuilds:
         return None
-    ver, eb = ebuilds[-1]
-    base_ver = re.sub(r"-r[0-9]+$", "", ver)
-    if strategy == "kernel-cachyos":
-        m = re.search(r'^CACHYOS_RELEASE="([^"]+)"', eb.read_text(encoding="utf-8"), re.M)
-        rel = m.group(1) if m else "1"
-        return f"{base_ver}-{rel}"
-    return base_ver
+    ver, _ = ebuilds[-1]
+    return re.sub(r"-r[0-9]+$", "", ver)
+
+
+def get_local_version(repo_root: Path, pkg: str, strategy: str = "") -> str | None:
+    hook = _LOCAL_VERSION_HOOKS.get(strategy)
+    if hook is not None:
+        return hook(repo_root, pkg)
+    return default_local_version(repo_root, pkg)
 
 
 def detect_ebuild_arches(

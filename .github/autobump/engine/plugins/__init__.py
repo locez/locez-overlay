@@ -7,39 +7,101 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ..common import BumpError, BumpSkip, get_local_version, parse_manifest
-from ..schema import AutomationConfig
-from .base import BumpContext, Strategy
+from ..common import BumpError, BumpSkip, get_local_version, parse_manifest, register_local_version_hook
+from ..schema import AutomationConfig, PackageSpec
+from .base import BumpContext, CustomDetectFn, GuardAlertFn, Strategy, StrategyPlugin
 from .cn_apps import bump_dingtalk, bump_feishu, bump_wps_office
 from .go_vendor import bump_go_vendor
-from .kernel import bump_cachyos, bump_xanmod
+from .kernel import bump_cachyos, bump_xanmod, check_zfs_unlock_alerts, get_cachyos_local_version
 from .proton import bump_dwproton, bump_proton_ge
 from .rust import bump_rust_crates, bump_rust_vendor
 from .simple import bump_cider, bump_github_release, bump_pypi
-from .tencent import bump_qqmusic, bump_tencent_qq, bump_wechat
+from .tencent import bump_qqmusic, bump_tencent_qq, bump_wechat, detect_wechat_update
 from .zig import bump_zig_vendor
 
-__all__ = ["BumpContext", "STRATEGIES", "Strategy", "bump_package"]
+__all__ = [
+    "BumpContext",
+    "PLUGINS",
+    "STRATEGIES",
+    "Strategy",
+    "StrategyPlugin",
+    "bump_package",
+    "run_custom_detect",
+    "run_guard_alerts",
+]
 
-STRATEGIES: dict[str, Strategy] = {
-    "pypi": bump_pypi,
-    "github-release": bump_github_release,
-    "cider": bump_cider,
-    "proton-ge": bump_proton_ge,
-    "dwproton": bump_dwproton,
-    "tencent-qq": bump_tencent_qq,
-    "qqmusic": bump_qqmusic,
-    "wechat": bump_wechat,
-    "feishu": bump_feishu,
-    "dingtalk": bump_dingtalk,
-    "wps-office": bump_wps_office,
-    "go-vendor": bump_go_vendor,
-    "rust-vendor": bump_rust_vendor,
-    "rust-crates": bump_rust_crates,
-    "zig-vendor": bump_zig_vendor,
-    "kernel-xanmod": bump_xanmod,
-    "kernel-cachyos": bump_cachyos,
+PLUGINS: dict[str, StrategyPlugin] = {
+    "pypi": StrategyPlugin(bump=bump_pypi),
+    "github-release": StrategyPlugin(bump=bump_github_release),
+    "cider": StrategyPlugin(bump=bump_cider),
+    "proton-ge": StrategyPlugin(bump=bump_proton_ge),
+    "dwproton": StrategyPlugin(bump=bump_dwproton),
+    "tencent-qq": StrategyPlugin(bump=bump_tencent_qq),
+    "qqmusic": StrategyPlugin(bump=bump_qqmusic),
+    "wechat": StrategyPlugin(bump=bump_wechat, detect_type="wechat-head", detect=detect_wechat_update),
+    "feishu": StrategyPlugin(bump=bump_feishu),
+    "dingtalk": StrategyPlugin(bump=bump_dingtalk),
+    "wps-office": StrategyPlugin(bump=bump_wps_office),
+    "go-vendor": StrategyPlugin(bump=bump_go_vendor),
+    "rust-vendor": StrategyPlugin(bump=bump_rust_vendor),
+    "rust-crates": StrategyPlugin(bump=bump_rust_crates),
+    "zig-vendor": StrategyPlugin(bump=bump_zig_vendor),
+    "kernel-xanmod": StrategyPlugin(
+        bump=bump_xanmod,
+        guard_type="keep-last-zfs-compatible",
+        check_alerts=check_zfs_unlock_alerts,
+    ),
+    "kernel-cachyos": StrategyPlugin(
+        bump=bump_cachyos,
+        local_version=get_cachyos_local_version,
+        guard_type="keep-last-zfs-compatible",
+        check_alerts=check_zfs_unlock_alerts,
+    ),
 }
+
+STRATEGIES: dict[str, Strategy] = {name: plugin.bump for name, plugin in PLUGINS.items()}
+
+_CUSTOM_DETECTORS: dict[str, CustomDetectFn] = {}
+_GUARD_ALERTS: dict[str, GuardAlertFn] = {}
+for _name, _plugin in PLUGINS.items():
+    if _plugin.local_version is not None:
+        register_local_version_hook(_name, _plugin.local_version)
+    if _plugin.detect_type and _plugin.detect is not None:
+        _CUSTOM_DETECTORS[_plugin.detect_type] = _plugin.detect
+    if _plugin.guard_type and _plugin.check_alerts is not None:
+        _GUARD_ALERTS[_plugin.guard_type] = _plugin.check_alerts
+
+
+def run_custom_detect(cfg: AutomationConfig, spec: PackageSpec) -> tuple[str, str] | None:
+    """Dispatch non-nvchecker detect.type to its registered plugin detector."""
+    dtype = str(spec.detect.get("type", "none"))
+    detector = _CUSTOM_DETECTORS.get(dtype)
+    if detector is None:
+        return None
+    return detector(cfg, spec)
+
+
+def run_guard_alerts(
+    cfg: AutomationConfig,
+    *,
+    only_pkg: str | None = None,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Dispatch retention.guard alert checks to registered plugin alert hooks."""
+    by_guard: dict[str, list[str]] = {}
+    for pkg, spec in sorted(cfg.packages.items()):
+        if only_pkg and pkg != only_pkg:
+            continue
+        guard = spec.retention.guard
+        if guard and guard != "none" and guard in _GUARD_ALERTS:
+            by_guard.setdefault(guard, []).append(pkg)
+
+    alerts: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+    for guard, pkgs in by_guard.items():
+        g_alerts, g_errors = _GUARD_ALERTS[guard](cfg, pkgs)
+        alerts.extend(g_alerts)
+        errors.extend(g_errors)
+    return alerts, errors
 
 
 def bump_package(

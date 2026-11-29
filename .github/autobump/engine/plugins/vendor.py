@@ -22,7 +22,7 @@ from ..deps import (
     ensure_deps_tarball,
     rewrite_ebuild_deps_metadata,
 )
-from ..retention import prune_keep_latest
+from ..retention import apply_retention
 from .base import BumpContext
 
 
@@ -51,11 +51,10 @@ def apply_vendor_retention(
 ) -> None:
     """Prune superseded ebuilds and vendor distfile Manifest entries according to spec.retention."""
     spec = ctx.spec
-    keep_count = spec.retention.count if spec.retention.type == "keep-latest" else 1
-    prune_keep_latest(
+    apply_retention(
         ctx.repo_root,
         spec.pkg,
-        keep_count,
+        spec.retention,
         entries,
         lambda v: [
             src_dist_for_ver(v),

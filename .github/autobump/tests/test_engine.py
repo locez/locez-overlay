@@ -17,7 +17,7 @@ if str(AUTOBUMP_DIR) not in sys.path:
     sys.path.insert(0, str(AUTOBUMP_DIR))
 
 from engine.builder import render_container_test_script, render_health_check_script, resolve_target_atom
-from engine.cli import detect_toml_changed_packages, resolve_package_arches
+from engine.cli import detect_shared_smoke_dependents, detect_toml_changed_packages, resolve_package_arches
 from engine.common import get_local_version, version_key
 from engine.context import _select_latest_ebuild
 from engine.deps import (
@@ -38,8 +38,8 @@ from engine.deps import (
     vendor_zig_deps,
 )
 from engine.detect import filter_throttled_updates
-from engine.notify import extract_log_excerpt, format_telegram_event
-from engine.plugins import STRATEGIES
+from engine.notify import extract_log_excerpt, format_issue_meta, format_telegram_event, parse_issue_meta
+from engine.plugins import PLUGINS, STRATEGIES
 from engine.plugins.base import BumpContext
 from engine.plugins.cn_apps import sign_wps_url
 from engine.plugins.kernel import _extract_filesdir_patches
@@ -359,6 +359,33 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         kept, throttled = filter_throttled_updates(updates, open_titles, "autobump-failed")
         self.assertEqual([u["upstream_ver"] for u in kept], ["12.1.2.30001", "9.0.1"])
         self.assertEqual([u["upstream_ver"] for u in throttled], ["12.1.2.30000"])
+
+        # Structured HTML comment metadata must work even when the human title omits '->'
+        meta_comment = format_issue_meta({"pkg": "net-im/dingtalk", "target_ver": "9.0.1", "stage": "build-test"})
+        structured_issues = [{"title": "Completely custom failure title", "body": f"Details\n{meta_comment}\n"}]
+        self.assertEqual(
+            parse_issue_meta(structured_issues[0]["body"], title=structured_issues[0]["title"]),
+            {"pkg": "net-im/dingtalk", "stage": "build-test", "target_ver": "9.0.1"},
+        )
+        kept2, throttled2 = filter_throttled_updates(updates, structured_issues, "autobump-failed")
+        self.assertEqual([u["pkg"] for u in throttled2], ["net-im/dingtalk"])
+        self.assertEqual(len(kept2), 2)
+
+    def test_plugin_ioc_and_shared_smoke_dependents(self) -> None:
+        # Ensure detect.py and common.py do not hardcode specific plugins
+        common_src = (AUTOBUMP_DIR / "engine" / "common.py").read_text(encoding="utf-8")
+        detect_src = (AUTOBUMP_DIR / "engine" / "detect.py").read_text(encoding="utf-8")
+        self.assertNotIn("kernel-cachyos", common_src)
+        self.assertNotIn("plugins.kernel", detect_src)
+        self.assertNotIn("plugins.tencent", detect_src)
+        self.assertIsNotNone(PLUGINS["kernel-cachyos"].local_version)
+        self.assertEqual(PLUGINS["wechat"].detect_type, "wechat-head")
+        self.assertEqual(PLUGINS["kernel-xanmod"].guard_type, "keep-last-zfs-compatible")
+
+        # Shared smoke helper changes must map back to dependent packages
+        deps = detect_shared_smoke_dependents(REPO_ROOT, {"proton-compat.sh"})
+        self.assertIn("app-emulation/proton-ge-bin", deps)
+        self.assertIn("app-emulation/dwproton-bin", deps)
 
     def test_cli_config_info_and_live_packages(self) -> None:
         info = json.loads(

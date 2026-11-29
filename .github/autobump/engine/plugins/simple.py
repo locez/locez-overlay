@@ -20,6 +20,7 @@ from ..common import (
     run,
     write_manifest,
 )
+from ..retention import apply_retention
 from .base import BumpContext
 
 
@@ -29,6 +30,7 @@ def _replace_single_ebuild(
     *,
     verify_fn: Callable[[list[Path], Path], None] | None = None,
     preserve_dists: tuple[str, ...] = (),
+    dist_candidates_fn: Callable[[str], list[str]] | None = None,
 ) -> None:
     pdir = ctx.pkg_dir
     ebuilds = list_release_ebuilds(ctx.repo_root, ctx.spec.pkg)
@@ -42,7 +44,9 @@ def _replace_single_ebuild(
     shutil.copy2(old_eb, new_eb)
 
     entries: dict[str, str] = {}
-    if preserve_dists:
+    if ctx.spec.retention.type == "keep-latest":
+        entries = parse_manifest(pdir / "Manifest")
+    elif preserve_dists:
         for existing_name, existing_line in parse_manifest(pdir / "Manifest").items():
             if any(fnmatch.fnmatchcase(existing_name, pat) for pat in preserve_dists):
                 entries[existing_name] = existing_line
@@ -56,9 +60,13 @@ def _replace_single_ebuild(
     if verify_fn:
         verify_fn(downloaded, new_eb)
 
-    for _, eb in ebuilds:
-        if eb != new_eb:
-            eb.unlink()
+    apply_retention(
+        ctx.repo_root,
+        ctx.spec.pkg,
+        ctx.spec.retention,
+        entries,
+        dist_candidates_fn or (lambda _v: []),
+    )
     write_manifest(pdir / "Manifest", entries)
 
 
