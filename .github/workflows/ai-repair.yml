@@ -65,6 +65,7 @@ jobs:
           PYTHON_TARGET=""
           IS_LIVE="false"
           ISSUE_BODY_ARGS=()
+          ISSUE_COMMENTS_ARGS=()
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             PKG="${{ inputs.package }}"
             LOCAL_VER="unknown"
@@ -75,6 +76,9 @@ jobs:
           else
             printf '%s' "$ISSUE_BODY" > "${{ runner.temp }}/issue-body.md"
             ISSUE_BODY_ARGS=(--issue-body-file "${{ runner.temp }}/issue-body.md")
+            if gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${{ github.event.issue.number }}/comments" > "${{ runner.temp }}/issue-comments.json" 2>/dev/null; then
+              ISSUE_COMMENTS_ARGS=(--issue-comments-file "${{ runner.temp }}/issue-comments.json")
+            fi
             META=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py parse-issue-meta \
               --title "$ISSUE_TITLE" \
               --body-file "${{ runner.temp }}/issue-body.md")
@@ -97,14 +101,14 @@ jobs:
           echo "python_target=$PYTHON_TARGET" >> "$GITHUB_OUTPUT"
           echo "live=$IS_LIVE" >> "$GITHUB_OUTPUT"
 
+          BASE_CTX_ARGS=()
           # Best-effort: download original failure-context artifact from the failed workflow run if still retained
           if [ -n "$ORIG_RUN_ID" ]; then
             mkdir -p "${{ runner.temp }}/orig-failure"
             if gh run download "$ORIG_RUN_ID" -n "failure-context-${SLUG}" -D "${{ runner.temp }}/orig-failure" 2>/dev/null; then
               if [ -f "${{ runner.temp }}/orig-failure/failure-context.json" ]; then
-                cp "${{ runner.temp }}/orig-failure/failure-context.json" "${{ runner.temp }}/failure-context.json"
+                BASE_CTX_ARGS=(--base-context "${{ runner.temp }}/orig-failure/failure-context.json")
                 echo "Restored original failure-context.json from workflow run ${ORIG_RUN_ID}."
-                exit 0
               fi
             fi
           fi
@@ -117,7 +121,9 @@ jobs:
             --target-ver "${TARGET:-latest}"
             --summary "$SUMMARY"
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            "${BASE_CTX_ARGS[@]}"
             "${ISSUE_BODY_ARGS[@]}"
+            "${ISSUE_COMMENTS_ARGS[@]}"
             --out "${{ runner.temp }}/failure-context.json"
           )
           [ -n "$PYTHON_TARGET" ] && CTX_ARGS+=(--python-target "$PYTHON_TARGET")

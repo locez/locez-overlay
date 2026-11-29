@@ -8,8 +8,37 @@ import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from .common import list_release_ebuilds
+
+_TRUSTED_COMMENT_ASSOCIATIONS: frozenset[str] = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_TRUSTED_BOT_LOGINS: frozenset[str] = frozenset({"github-actions[bot]"})
+
+
+def format_trusted_issue_comments(raw_comments: list[dict[str, Any]], *, max_chars: int = 8000) -> str:
+    """Filter GitHub Issue comments to trusted maintainers/bots (anti-prompt-injection) and drop bare /ai-fix noise."""
+    blocks: list[str] = []
+    for item in raw_comments:
+        if not isinstance(item, dict):
+            continue
+        user = item.get("user") if isinstance(item.get("user"), dict) else {}
+        login = str(user.get("login", "") or "")
+        assoc = str(item.get("author_association", "") or "").upper()
+        if assoc not in _TRUSTED_COMMENT_ASSOCIATIONS and login not in _TRUSTED_BOT_LOGINS:
+            continue
+        body = str(item.get("body", "") or "").strip()
+        if not body or body == "/ai-fix":
+            continue
+        ts = str(item.get("created_at", "") or "").strip()
+        header = f"### @{login or 'maintainer'}" + (f" ({ts})" if ts else "")
+        blocks.append(f"{header}\n{body}")
+    if not blocks:
+        return ""
+    text = "\n\n".join(blocks)
+    if len(text) > max_chars:
+        text = "...(older comments truncated)\n\n" + text[-(max_chars - 32) :]
+    return text
 
 _RUN_ID_RE = re.compile(r"/actions/runs/([0-9]+)\b")
 _ISSUE_DETAIL_BLOCK_RE = re.compile(r"```\n(.*?)\n```", re.S)
@@ -47,6 +76,7 @@ class FailureContext:
     ebuild_content: str = ""
     git_diff: str = ""
     logs: dict[str, str] = field(default_factory=dict)
+    issue_comments: str = ""
     python_target: str = ""
     live: bool = False
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -85,6 +115,7 @@ def collect_failure_context(
     run_url: str = "",
     log_files: dict[str, Path] | None = None,
     issue_body: str = "",
+    issue_comments: str = "",
     python_target: str = "",
     live: bool = False,
     max_log_chars: int = 8000,
@@ -134,6 +165,7 @@ def collect_failure_context(
         ebuild_content=ebuild_content,
         git_diff=git_diff,
         logs=logs,
+        issue_comments=issue_comments,
         python_target=python_target,
         live=live,
     )

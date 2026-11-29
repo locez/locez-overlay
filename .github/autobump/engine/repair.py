@@ -298,6 +298,8 @@ def render_repair_prompt(
         ctx.summary.strip() or "(no summary)",
         "```",
     ]
+    if ctx.issue_comments.strip():
+        sections += ["", "## Maintainer Issue Discussion & Hints", ctx.issue_comments.strip()]
     if ctx.ebuild_content.strip():
         sections += ["", f"## Current Ebuild (`{ctx.ebuild_path or ctx.pkg}`)", "```bash", ctx.ebuild_content.strip(), "```"]
     if ctx.git_diff.strip():

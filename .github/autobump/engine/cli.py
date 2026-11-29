@@ -12,7 +12,12 @@ from typing import Any
 
 from .builder import render_container_test_script, render_health_check_script, resolve_target_atom
 from .common import detect_ebuild_arches, get_local_version
-from .context import collect_failure_context, extract_issue_failure_info
+from .context import (
+    FailureContext,
+    collect_failure_context,
+    extract_issue_failure_info,
+    format_trusted_issue_comments,
+)
 from .deps import DepsOptions, build_deps_for_package, resolve_packages_deps
 from .detect import detect_updates
 from .git_pr import merge_pr, publish_pr
@@ -269,6 +274,25 @@ def _cmd_collect_context(cfg: AutomationConfig, args: argparse.Namespace) -> int
     issue_body = ""
     if args.issue_body_file and Path(args.issue_body_file).is_file():
         issue_body = Path(args.issue_body_file).read_text(encoding="utf-8", errors="replace")
+    issue_comments = ""
+    if args.issue_comments_file and Path(args.issue_comments_file).is_file():
+        try:
+            raw_comments = json.loads(Path(args.issue_comments_file).read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_comments, list):
+                issue_comments = format_trusted_issue_comments(raw_comments)
+        except json.JSONDecodeError:
+            pass
+    if args.base_context and Path(args.base_context).is_file():
+        ctx = FailureContext.from_file(Path(args.base_context))
+        if issue_comments:
+            ctx.issue_comments = issue_comments
+        if args.python_target and not ctx.python_target:
+            ctx.python_target = args.python_target
+        if args.live:
+            ctx.live = True
+        ctx.write(Path(args.out))
+        print(f"Merged FailureContext to {args.out}")
+        return 0
     ctx = collect_failure_context(
         repo_root=cfg.repo_root,
         pkg=args.pkg,
@@ -279,6 +303,7 @@ def _cmd_collect_context(cfg: AutomationConfig, args: argparse.Namespace) -> int
         run_url=args.run_url,
         log_files=log_map,
         issue_body=issue_body,
+        issue_comments=issue_comments,
         python_target=args.python_target,
         live=args.live,
     )
@@ -487,6 +512,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-url", default="")
     p.add_argument("--log", action="append", default=[], help="name=path log files to attach")
     p.add_argument("--issue-body-file", default="", help="Optional GitHub Issue body markdown to extract summary/log excerpts")
+    p.add_argument("--issue-comments-file", default="", help="Optional JSON array of GitHub Issue comments (filtered to trusted maintainers/bots)")
+    p.add_argument("--base-context", default="", help="Optional existing FailureContext JSON to enrich with issue comments/params")
     p.add_argument("--python-target", default="", help="Optional PYTHON_TARGETS impl (e.g. python3_15)")
     p.add_argument("--live", action="store_true", help="Failure occurred while building 9999 live ebuild")
     p.add_argument("--out", required=True)
