@@ -225,7 +225,6 @@ runs:
         ARGS=(
           ai-repair
           --context "${{ inputs.context-file }}"
-          --trace-out "${{ runner.temp }}/ai-trajectory.jsonl"
           --result-file "${{ runner.temp }}/ai-result.json"
         )
         [ "${{ inputs.force }}" = "true" ] && ARGS+=(--force)
@@ -257,17 +256,6 @@ runs:
       if: always() && inputs.failure-image != ''
       shell: bash
       run: docker rmi -f "${{ inputs.failure-image }}" >/dev/null 2>&1 || true
-
-    - name: Upload AI repair trajectory artifact
-      if: always() && steps.gate.outputs.should_run == 'true'
-      uses: actions/upload-artifact@v7
-      with:
-        name: ai-trajectory-${{ steps.gate.outputs.slug }}
-        path: |
-          ${{ runner.temp }}/ai-trajectory.jsonl
-          ${{ runner.temp }}/ai-result.json
-        if-no-files-found: ignore
-        retention-days: 14
 
     - name: Verify AI patch with pkgcheck
       id: ai_pkgcheck

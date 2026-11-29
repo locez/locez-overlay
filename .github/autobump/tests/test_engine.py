@@ -68,8 +68,10 @@ from engine.repair import (
     _strip_git_extraheader,
     build_isolated_host_env,
     build_merry_docker_cmd,
+    build_redaction_values,
     collect_merry_container_env,
     has_merry_provider_config,
+    redact_sensitive_text,
     render_repair_prompt,
     run_ai_repair,
     validate_allowed_changes,
@@ -439,10 +441,30 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             # 4. Hot and cold container entrypoints are valid bash
             for hot in (True, False):
                 script = render_repair_container_entrypoint(cfg, pkg="dev-python/qasync", hot_scene=hot)
-                self.assertIn("/usr/local/bin/merry --sandbox off --trust-workspace yes --always-approve run --events-jsonl -", script)
+                self.assertIn("/usr/local/bin/merry --sandbox off --trust-workspace yes --always-approve run --no-preferences -", script)
                 sp = root / f"entry-{hot}.sh"
                 sp.write_text(script, encoding="utf-8")
                 subprocess.run(["bash", "-n", str(sp)], check=True)
+
+            # 4b. Secret & base-URL host redaction must scrub credentials without mangling unrelated words
+            redactions = build_redaction_values(
+                {
+                    "MERRY_API_KEY": "sk-super-secret-token",
+                    "MERRY_BASE_URL": "https://relay.private.example:8443/v1",
+                    "MERRY_MODEL": "my-private-model",
+                    "MERRY_REASONING_EFFORT": "high",
+                }
+            )
+            sample_log = (
+                "POST https://relay.private.example:8443/v1/chat failed: "
+                "TLS error for relay.private.example using my-private-model; "
+                "Authorization: Bearer sk-super-secret-token; building highway lib"
+            )
+            scrubbed = redact_sensitive_text(sample_log, redactions)
+            self.assertNotIn("relay.private.example", scrubbed)
+            self.assertNotIn("sk-super-secret-token", scrubbed)
+            self.assertNotIn("my-private-model", scrubbed)
+            self.assertIn("highway", scrubbed)
 
             # 5. Disabled by default unless force=True
             ctx_path = root / "ctx.json"

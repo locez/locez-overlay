@@ -387,6 +387,6 @@ def render_repair_container_entrypoint(
 
     lines += [
         f"cd {shlex.quote(overlay_mount)}",
-        f"exec {shlex.quote(merry_bin_mount)} --sandbox off --trust-workspace yes --always-approve run --events-jsonl - < {shlex.quote(prompt_mount)}",
+        f"exec {shlex.quote(merry_bin_mount)} --sandbox off --trust-workspace yes --always-approve run --no-preferences - < {shlex.quote(prompt_mount)}",
     ]
     return "\n".join(lines) + "\n"

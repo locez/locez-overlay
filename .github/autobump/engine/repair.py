@@ -20,12 +20,16 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
+import threading
 import uuid
-from collections.abc import Iterator, Mapping
+from collections import deque
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .builder import render_repair_container_entrypoint
 from .common import BumpError, run
@@ -61,6 +65,56 @@ _HOST_BASE_ENV_KEYS: tuple[str, ...] = (
 )
 
 _GIT_EXTRAHEADER_LINE_RE = re.compile(r"^\s*extraheader\s*=.*$", re.I | re.M)
+_AUTH_HEADER_RE = re.compile(r"(?i)\b(Bearer\s+|x-api-key\s*:\s*|api[-_]?key\s*[=:]\s*)([^\s\"',;]+)")
+_REDACT_VALUE_KEYS: tuple[str, ...] = (
+    "MERRY_API_KEY",
+    "AI_REPAIR_API_KEY",
+    "MERRY_BASE_URL",
+    "MERRY_MODEL",
+    "MERRY_PROVIDER",
+)
+_REDACTED = "[REDACTED]"
+
+
+def build_redaction_values(source_env: Mapping[str, str]) -> tuple[str, ...]:
+    """Collect sensitive secret literals (including BASE_URL netloc/hostname) for log redaction."""
+    values: set[str] = set()
+    for key in _REDACT_VALUE_KEYS:
+        val = source_env.get(key, "").strip()
+        if len(val) >= 4:
+            values.add(val)
+
+    base_url = source_env.get("MERRY_BASE_URL", "").strip()
+    if base_url:
+        parsed = urlparse(base_url)
+        for part in (parsed.netloc, parsed.hostname or ""):
+            part = part.strip()
+            if len(part) >= 4:
+                values.add(part)
+
+    key_file_raw = source_env.get("MERRY_API_KEY_FILE", "").strip()
+    if key_file_raw:
+        key_file = Path(key_file_raw).expanduser()
+        if key_file.is_file():
+            try:
+                content = key_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if len(content) >= 4:
+                    values.add(content)
+            except OSError:
+                pass
+
+    return tuple(sorted(values, key=len, reverse=True))
+
+
+def redact_sensitive_text(text: str, secret_values: Sequence[str]) -> str:
+    """Scrub secret values, base-URL hosts, and auth header tokens from container output."""
+    if not text:
+        return text
+    out = text
+    for secret in secret_values:
+        if secret and secret in out:
+            out = out.replace(secret, _REDACTED)
+    return _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", out)
 
 
 def changed_files_in_repo(repo_root: Path) -> list[str]:
@@ -376,25 +430,63 @@ def _run_container_merry(
         binpkg_dir=binpkg_dir,
         distdir=distdir,
     )
-    timed_out_stdout: str | bytes | None = None
+    redaction_values = build_redaction_values({**os.environ, **merry_env})
+    tail_lines: deque[str] = deque(maxlen=200)
+    trace_fh = None
+    if trace_file is not None:
+        trace_file.parent.mkdir(parents=True, exist_ok=True)
+        trace_fh = trace_file.open("w", encoding="utf-8")
+
+    proc: subprocess.Popen[str] | None = None
+    timed_out = False
+    reader_thread: threading.Thread | None = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             docker_cmd,
             cwd=str(cfg.repo_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-            capture_output=True,
-            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
             env={**os.environ, **pass_env},
         )
-    except subprocess.TimeoutExpired as exc:
-        subprocess.run(["docker", "rm", "-f", cname], check=False, capture_output=True)
-        timed_out_stdout = exc.stdout
-        proc = None
+
+        def _stream_output() -> None:
+            assert proc is not None and proc.stdout is not None
+            for raw_line in proc.stdout:
+                clean = redact_sensitive_text(raw_line, redaction_values)
+                sys.stderr.write(clean)
+                sys.stderr.flush()
+                tail_lines.append(clean)
+                if trace_fh is not None:
+                    trace_fh.write(clean)
+                    trace_fh.flush()
+
+        reader_thread = threading.Thread(target=_stream_output, daemon=True)
+        reader_thread.start()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            subprocess.run(["docker", "rm", "-f", cname], check=False, capture_output=True)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        finally:
+            if reader_thread is not None:
+                reader_thread.join(timeout=15)
+            if proc.stdout is not None:
+                proc.stdout.close()
     finally:
+        if trace_fh is not None:
+            trace_fh.close()
         _fix_host_ownership(cfg.repo_root, ctx.pkg, cfg.ai_repair.allowed_extra_paths, container_image)
 
-    if proc is None:
-        _write_trace(trace_file, timed_out_stdout)
+    if timed_out or proc is None:
         _revert_workspace(cfg.repo_root)
         return {
             "status": "timeout",
@@ -403,8 +495,8 @@ def _run_container_merry(
             "message": f"Containerized Merry repair timed out after {timeout}s; workspace reverted.",
         }
 
-    _write_trace(trace_file, proc.stdout)
-    return proc
+    tail_text = "".join(tail_lines)
+    return subprocess.CompletedProcess(docker_cmd, proc.returncode, stdout=tail_text, stderr="")
 
 
 def _run_host_command(
