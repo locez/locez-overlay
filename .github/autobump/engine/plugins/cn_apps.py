@@ -1,25 +1,15 @@
-"""Strategies for multi-arch proprietary Linux desktop .deb apps (Feishu, DingTalk)."""
+"""Strategies for multi-arch proprietary Linux desktop .deb apps (Feishu, DingTalk, WPS Office)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
-import shutil
 import time
 import urllib.parse
 
-from ..common import (
-    BumpError,
-    BumpSkip,
-    dist_manifest_line,
-    download_file,
-    http_get_redirect_location,
-    http_get_text,
-    list_release_ebuilds,
-    write_manifest,
-)
-from .base import BumpContext
+from ..common import BumpError, BumpSkip, download_file, http_get_redirect_location, http_get_text
+from .base import BumpContext, commit_ebuild_bump, require_latest_ebuild
 
 FEISHU_API_URL = "https://www.feishu.cn/api/downloads"
 DINGTALK_AMD64_REDIRECT = "https://www.dingtalk.com/win/d/qd=linux_amd64"
@@ -38,13 +28,10 @@ def sign_wps_url(url: str, *, now: int | None = None) -> str:
 
 def bump_feishu(ctx: BumpContext) -> str:
     """Bump app-office/bytedance-feishu using the official Feishu downloads JSON API."""
-    pdir = ctx.pkg_dir
-    ebuilds = list_release_ebuilds(ctx.repo_root, ctx.spec.pkg)
-    old_ver, old_eb = ebuilds[-1]
-    if re.sub(r"-r[0-9]+$", "", old_ver) == ctx.target_ver:
-        raise BumpSkip(f"{ctx.spec.pkg} already at {ctx.target_ver}")
+    old_ver, old_eb = require_latest_ebuild(ctx)
+    api_url = str(ctx.spec.detect.get("url") or FEISHU_API_URL)
 
-    data = json.loads(http_get_text(FEISHU_API_URL))
+    data = json.loads(http_get_text(api_url))
     versions = data.get("versions", {})
     x64_url = versions.get("Linux_deb_x64", {}).get("download_link", "")
     arm_url = versions.get("Linux_deb_arm", {}).get("download_link", "")
@@ -75,32 +62,22 @@ def bump_feishu(ctx: BumpContext) -> str:
     if x64_tpl not in eb_new or arm_tpl not in eb_new:
         raise BumpError("Failed to update amd64/arm64 SRC_URI URLs in bytedance-feishu ebuild")
 
-    new_eb = pdir / f"{ctx.spec.pn}-{new_ver}.ebuild"
-    new_eb.write_text(eb_new, encoding="utf-8")
-    for _, eb in ebuilds:
-        if eb != new_eb:
-            eb.unlink()
-
-    write_manifest(
-        pdir / "Manifest",
-        {
-            x64_dist: dist_manifest_line(x64_dist, x64_dl),
-            arm_dist: dist_manifest_line(arm_dist, arm_dl),
-        },
-    )
+    commit_ebuild_bump(ctx, new_ver=new_ver, new_eb_text=eb_new, downloaded={x64_dist: x64_dl, arm_dist: arm_dl})
     return new_ver
 
 
 def bump_dingtalk(ctx: BumpContext) -> str:
     """Bump net-im/dingtalk using official amd64/arm64 Linux deb download redirects."""
-    pdir = ctx.pkg_dir
-    ebuilds = list_release_ebuilds(ctx.repo_root, ctx.spec.pkg)
-    old_ver, old_eb = ebuilds[-1]
-    if re.sub(r"-r[0-9]+$", "", old_ver) == ctx.target_ver:
-        raise BumpSkip(f"{ctx.spec.pkg} already at {ctx.target_ver}")
+    old_ver, old_eb = require_latest_ebuild(ctx)
+    amd64_redirect = str(ctx.spec.detect.get("url") or DINGTALK_AMD64_REDIRECT)
+    arm64_redirect = (
+        amd64_redirect.replace("linux_amd64", "linux_arm64")
+        if "linux_amd64" in amd64_redirect
+        else DINGTALK_ARM64_REDIRECT
+    )
 
-    amd64_url = http_get_redirect_location(DINGTALK_AMD64_REDIRECT)
-    arm64_url = http_get_redirect_location(DINGTALK_ARM64_REDIRECT)
+    amd64_url = http_get_redirect_location(amd64_redirect)
+    arm64_url = http_get_redirect_location(arm64_redirect)
 
     m_amd64 = re.search(r"com\.alibabainc\.dingtalk_([0-9]+(?:\.[0-9]+)+)_amd64\.deb$", amd64_url)
     m_arm64 = re.search(r"com\.alibabainc\.dingtalk_([0-9]+(?:\.[0-9]+)+)_arm64\.deb$", arm64_url)
@@ -118,31 +95,21 @@ def bump_dingtalk(ctx: BumpContext) -> str:
     amd64_dl = download_file(amd64_url, ctx.work / amd64_dist)
     arm64_dl = download_file(arm64_url, ctx.work / arm64_dist)
 
-    new_eb = pdir / f"{ctx.spec.pn}-{new_ver}.ebuild"
-    shutil.copy2(old_eb, new_eb)
-    for _, eb in ebuilds:
-        if eb != new_eb:
-            eb.unlink()
-
-    write_manifest(
-        pdir / "Manifest",
-        {
-            amd64_dist: dist_manifest_line(amd64_dist, amd64_dl),
-            arm64_dist: dist_manifest_line(arm64_dist, arm64_dl),
-        },
+    commit_ebuild_bump(
+        ctx,
+        new_ver=new_ver,
+        new_eb_text=old_eb.read_text(encoding="utf-8"),
+        downloaded={amd64_dist: amd64_dl, arm64_dist: arm64_dl},
     )
     return new_ver
 
 
 def bump_wps_office(ctx: BumpContext) -> str:
     """Bump app-office/wps-office (12.x Chinese personal edition) via linux.wps.cn."""
-    pdir = ctx.pkg_dir
-    ebuilds = list_release_ebuilds(ctx.repo_root, ctx.spec.pkg)
-    old_ver, old_eb = ebuilds[-1]
-    if re.sub(r"-r[0-9]+$", "", old_ver) == ctx.target_ver:
-        raise BumpSkip(f"{ctx.spec.pkg} already at {ctx.target_ver}")
+    old_ver, old_eb = require_latest_ebuild(ctx)
+    page_url = str(ctx.spec.detect.get("url") or WPS_LINUX_PAGE)
 
-    html = http_get_text(WPS_LINUX_PAGE)
+    html = http_get_text(page_url)
     m = re.search(
         r"wps-office_([0-9]+(?:\.[0-9]+)+)\.AK\.preread\.sw\.Personal_([0-9]+)_amd64\.deb",
         html,
@@ -166,11 +133,5 @@ def bump_wps_office(ctx: BumpContext) -> str:
     if f'MY_BUILD_ID="{build_id}"' not in eb_new:
         raise BumpError("Failed to update MY_BUILD_ID in wps-office ebuild")
 
-    new_eb = pdir / f"{ctx.spec.pn}-{new_ver}.ebuild"
-    new_eb.write_text(eb_new, encoding="utf-8")
-    for _, eb in ebuilds:
-        if eb != new_eb:
-            eb.unlink()
-
-    write_manifest(pdir / "Manifest", {distname: dist_manifest_line(distname, dl)})
+    commit_ebuild_bump(ctx, new_ver=new_ver, new_eb_text=eb_new, downloaded={distname: dl})
     return new_ver

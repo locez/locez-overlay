@@ -2,26 +2,14 @@
 
 from __future__ import annotations
 
-import fnmatch
 import json
-import re
-import shutil
 from pathlib import Path
 from typing import Callable
 
-from ..common import (
-    BumpError,
-    BumpSkip,
-    dist_manifest_line,
-    download_file,
-    http_get_text,
-    list_release_ebuilds,
-    parse_manifest,
-    run,
-    write_manifest,
-)
-from ..retention import apply_retention
-from .base import BumpContext
+from ..common import BumpError, download_file, http_get_text, run
+from .base import BumpContext, commit_ebuild_bump, require_latest_ebuild
+
+CIDER_POOL_URL = "https://repo.cider.sh/apt/pool/main/"
 
 
 def _replace_single_ebuild(
@@ -32,42 +20,27 @@ def _replace_single_ebuild(
     preserve_dists: tuple[str, ...] = (),
     dist_candidates_fn: Callable[[str], list[str]] | None = None,
 ) -> None:
-    pdir = ctx.pkg_dir
-    ebuilds = list_release_ebuilds(ctx.repo_root, ctx.spec.pkg)
-    if not ebuilds:
-        raise BumpError(f"No existing release ebuild found for {ctx.spec.pkg}")
-    old_ver, old_eb = ebuilds[-1]
-    if re.sub(r"-r[0-9]+$", "", old_ver) == ctx.target_ver:
-        raise BumpSkip(f"{ctx.spec.pkg} is already at {ctx.target_ver}")
+    _, old_eb = require_latest_ebuild(ctx)
+    new_eb = ctx.pkg_dir / f"{ctx.spec.pn}-{ctx.target_ver}.ebuild"
 
-    new_eb = pdir / f"{ctx.spec.pn}-{ctx.target_ver}.ebuild"
-    shutil.copy2(old_eb, new_eb)
-
-    entries: dict[str, str] = {}
-    if ctx.spec.retention.type == "keep-latest":
-        entries = parse_manifest(pdir / "Manifest")
-    elif preserve_dists:
-        for existing_name, existing_line in parse_manifest(pdir / "Manifest").items():
-            if any(fnmatch.fnmatchcase(existing_name, pat) for pat in preserve_dists):
-                entries[existing_name] = existing_line
-
-    downloaded: list[Path] = []
+    downloaded_map: dict[str, Path] = {}
+    downloaded_list: list[Path] = []
     for distname, url in dist_map:
         dl = download_file(url, ctx.work / distname)
-        downloaded.append(dl)
-        entries[distname] = dist_manifest_line(distname, dl)
+        downloaded_map[distname] = dl
+        downloaded_list.append(dl)
 
     if verify_fn:
-        verify_fn(downloaded, new_eb)
+        verify_fn(downloaded_list, new_eb)
 
-    apply_retention(
-        ctx.repo_root,
-        ctx.spec.pkg,
-        ctx.spec.retention,
-        entries,
-        dist_candidates_fn or (lambda _v: []),
+    commit_ebuild_bump(
+        ctx,
+        new_ver=ctx.target_ver,
+        new_eb_text=old_eb.read_text(encoding="utf-8"),
+        downloaded=downloaded_map,
+        preserve_dists=preserve_dists,
+        dist_candidates_fn=dist_candidates_fn,
     )
-    write_manifest(pdir / "Manifest", entries)
 
 
 def bump_pypi(ctx: BumpContext) -> None:
@@ -106,8 +79,9 @@ def bump_github_release(ctx: BumpContext) -> None:
 
 
 def bump_cider(ctx: BumpContext) -> None:
+    pool_url = str(ctx.spec.detect.get("url") or CIDER_POOL_URL).rstrip("/")
     distname = f"cider-v{ctx.target_ver}-linux-x64.deb"
-    url = f"https://repo.cider.sh/apt/pool/main/{distname}"
+    url = f"{pool_url}/{distname}"
 
     def verify_cider(files: list[Path], _eb: Path) -> None:
         deb = files[0]

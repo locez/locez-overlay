@@ -42,11 +42,11 @@ from engine.git_pr import merge_pr, publish_pr
 from engine.notify import extract_log_excerpt, format_issue_meta, format_telegram_event, parse_issue_meta
 from engine.plugins import PLUGINS, STRATEGIES
 from engine.plugins.base import BumpContext
-from engine.plugins.cn_apps import sign_wps_url
+from engine.plugins.cn_apps import WPS_SECURITY_KEY, sign_wps_url
 from engine.plugins.kernel import _extract_filesdir_patches
 from engine.plugins.rust import parse_crates_from_ebuild
 from engine.plugins.simple import bump_github_release
-from engine.plugins.tencent import bump_qqmusic, sign_tencent_qq_url
+from engine.plugins.tencent import QQ_SIGN_API_URL, bump_qqmusic, sign_tencent_qq_url
 from engine.python_compat import (
     compute_target_compat,
     format_python_compat,
@@ -649,6 +649,19 @@ SRC_URI="
             qq_signed = sign_tencent_qq_url("https://qqdl.gtimg.cn/qqfile/QQNTV2/test.deb")
         self.assertEqual(qq_signed, "https://qqdl.gtimg.cn/qqfile/QQNTV2/test.deb?sign=abc123&t=1795855379")
 
+        # Contract check: Python plugins and Cloudflare Worker must share identical signing constants
+        worker_js = REPO_ROOT / ".github" / "worker" / "worker.js"
+        if worker_js.is_file():
+            import re
+
+            wtext = worker_js.read_text(encoding="utf-8")
+            wps_m = re.search(r'const\s+WPS_SECURITY_KEY\s*=\s*"([^"]+)"', wtext)
+            qq_m = re.search(r'const\s+QQ_SIGN_API\s*=\s*"([^"]+)"', wtext)
+            self.assertIsNotNone(wps_m)
+            self.assertIsNotNone(qq_m)
+            self.assertEqual(wps_m.group(1), WPS_SECURITY_KEY)
+            self.assertEqual(qq_m.group(1), QQ_SIGN_API_URL)
+
     def test_health_script_valid_bash_and_package_registration_drift(self) -> None:
         cfg = load_config(REPO_ROOT)
         script = render_health_check_script(cfg, overlay_mount="/overlay", log_dir="/health-logs")
@@ -717,7 +730,11 @@ build = { mode = "emerge-full" }
             )
             work = root / "work"
             work.mkdir()
-            spec = PackageSpec(pkg="media-sound/qqmusic", strategy="qqmusic")
+            spec = PackageSpec(
+                pkg="media-sound/qqmusic",
+                strategy="qqmusic",
+                detect={"type": "nvchecker", "url": "https://mirror.example.invalid/download.html"},
+            )
             cfg = AutomationConfig(
                 repo_root=root,
                 overlay=OverlayConfig(name="test", repository="org/test", base_branch="master", maintainer="me"),
@@ -739,10 +756,12 @@ build = { mode = "emerge-full" }
 
             ctx = BumpContext(cfg=cfg, spec=spec, target_ver="1.2.0", work=work)
             with (
-                patch("engine.plugins.tencent.http_get_text", return_value=fake_html),
+                patch("engine.plugins.tencent.http_get_text", return_value=fake_html) as get_mock,
                 patch("engine.plugins.tencent.download_file", side_effect=fake_download),
             ):
                 new_ver = bump_qqmusic(ctx)
+
+            get_mock.assert_called_once_with("https://mirror.example.invalid/download.html")
 
             self.assertEqual(new_ver, "1.2.0")
             self.assertFalse((pdir / "qqmusic-1.1.8-r2.ebuild").exists())

@@ -4,9 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import fnmatch
 from pathlib import Path
+import re
 from typing import Any, Protocol
 
+from ..common import (
+    BumpError,
+    BumpSkip,
+    dist_manifest_line,
+    list_release_ebuilds,
+    parse_manifest,
+    write_manifest,
+)
+from ..retention import apply_retention
 from ..schema import AutomationConfig, PackageSpec
 
 
@@ -50,3 +61,51 @@ class StrategyPlugin:
     guard_type: str = ""
     check_alerts: GuardAlertFn | None = None
     validate_opts: ValidateOptsFn | None = None
+
+
+def require_latest_ebuild(ctx: BumpContext, *, skip_if_same: bool = True) -> tuple[str, Path]:
+    """Return (latest_ver, latest_ebuild_path), raising BumpSkip if already at target_ver."""
+    ebuilds = list_release_ebuilds(ctx.repo_root, ctx.spec.pkg)
+    if not ebuilds:
+        raise BumpError(f"No existing release ebuild found for {ctx.spec.pkg}")
+    old_ver, old_eb = ebuilds[-1]
+    if skip_if_same and re.sub(r"-r[0-9]+$", "", old_ver) == ctx.target_ver:
+        raise BumpSkip(f"{ctx.spec.pkg} is already at {ctx.target_ver}")
+    return old_ver, old_eb
+
+
+def commit_ebuild_bump(
+    ctx: BumpContext,
+    *,
+    new_ver: str,
+    new_eb_text: str,
+    downloaded: dict[str, Path],
+    preserve_dists: tuple[str, ...] = (),
+    dist_candidates_fn: Callable[[str], list[str]] | None = None,
+) -> Path:
+    """Write new ebuild, apply declarative retention policy, and regenerate thin Manifest."""
+    pdir = ctx.pkg_dir
+    new_eb = pdir / f"{ctx.spec.pn}-{new_ver}.ebuild"
+    new_eb.write_text(new_eb_text, encoding="utf-8")
+
+    manifest_path = pdir / "Manifest"
+    entries: dict[str, str] = {}
+    if ctx.spec.retention.type == "keep-latest":
+        entries = parse_manifest(manifest_path)
+    elif preserve_dists:
+        for existing_name, existing_line in parse_manifest(manifest_path).items():
+            if any(fnmatch.fnmatchcase(existing_name, pat) for pat in preserve_dists):
+                entries[existing_name] = existing_line
+
+    for distname, dl_path in downloaded.items():
+        entries[distname] = dist_manifest_line(distname, dl_path)
+
+    apply_retention(
+        ctx.repo_root,
+        ctx.spec.pkg,
+        ctx.spec.retention,
+        entries,
+        dist_candidates_fn or (lambda _v: []),
+    )
+    write_manifest(manifest_path, entries)
+    return new_eb

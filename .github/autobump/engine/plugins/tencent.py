@@ -1,29 +1,25 @@
-"""Strategies for Tencent Linux desktop packages (tencent-qq, wechat)."""
+"""Strategies for Tencent Linux desktop packages (tencent-qq, wechat, qqmusic)."""
 
 from __future__ import annotations
 
 import json
 import re
-import shutil
 import urllib.request
 
 from ..common import (
     BumpError,
     BumpSkip,
     USER_AGENT,
-    dist_manifest_line,
     download_file,
     extract_deb_control_field,
     get_local_version,
     http_get_text,
     http_head,
-    list_release_ebuilds,
     parse_manifest,
     version_key,
-    write_manifest,
 )
 from ..schema import AutomationConfig, PackageSpec
-from .base import BumpContext
+from .base import BumpContext, commit_ebuild_bump, require_latest_ebuild
 
 WECHAT_X64_URL = "https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb"
 WECHAT_ARM64_URL = "https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_arm64.deb"
@@ -55,13 +51,10 @@ def sign_tencent_qq_url(url: str, *, timeout: int = 30) -> str:
 
 
 def bump_tencent_qq(ctx: BumpContext) -> str:
-    pdir = ctx.pkg_dir
-    ebuilds = list_release_ebuilds(ctx.repo_root, ctx.spec.pkg)
-    old_ver, old_eb = ebuilds[-1]
-    if re.sub(r"-r[0-9]+$", "", old_ver) == ctx.target_ver:
-        raise BumpSkip(f"{ctx.spec.pkg} already at {ctx.target_ver}")
+    _, old_eb = require_latest_ebuild(ctx)
+    config_url = str(ctx.spec.detect.get("url") or QQ_CONFIG_URL)
 
-    js = http_get_text(QQ_CONFIG_URL)
+    js = http_get_text(config_url)
     m = re.search(r"var\s+params\s*=\s*(\{.*?\});", js, re.S)
     if not m:
         raise BumpError("Failed to parse params JSON from Tencent QQ linuxConfig.js")
@@ -97,18 +90,11 @@ def bump_tencent_qq(ctx: BumpContext) -> str:
     if f'BUILD="{new_build}"' not in eb_text_new or base_url not in eb_text_new:
         raise BumpError("Failed to update BUILD or qq_src_uri() in tencent-qq ebuild")
 
-    new_eb = pdir / f"{ctx.spec.pn}-{new_ver}.ebuild"
-    new_eb.write_text(eb_text_new, encoding="utf-8")
-    for _, eb in ebuilds:
-        if eb != new_eb:
-            eb.unlink()
-
-    write_manifest(
-        pdir / "Manifest",
-        {
-            amd64_dist: dist_manifest_line(amd64_dist, amd64_dl),
-            arm64_dist: dist_manifest_line(arm64_dist, arm64_dl),
-        },
+    commit_ebuild_bump(
+        ctx,
+        new_ver=new_ver,
+        new_eb_text=eb_text_new,
+        downloaded={amd64_dist: amd64_dl, arm64_dist: arm64_dl},
     )
     return new_ver
 
@@ -134,9 +120,7 @@ def detect_wechat_update(cfg: AutomationConfig, spec: PackageSpec) -> tuple[str,
 
 
 def bump_wechat(ctx: BumpContext) -> str:
-    pdir = ctx.pkg_dir
-    ebuilds = list_release_ebuilds(ctx.repo_root, ctx.spec.pkg)
-    old_ver, old_eb = ebuilds[-1]
+    old_ver, old_eb = require_latest_ebuild(ctx, skip_if_same=False)
     old_base = re.sub(r"-r[0-9]+$", "", old_ver)
 
     x64_tmp = download_file(WECHAT_X64_URL, ctx.work / "WeChatLinux_x86_64.deb")
@@ -154,20 +138,13 @@ def bump_wechat(ctx: BumpContext) -> str:
     if arm_ver != new_ver:
         raise BumpError(f"WeChat arch version mismatch: x86_64={new_ver}, arm64={arm_ver}")
 
-    x64_dist = f"{ctx.spec.pn}-{new_ver}_x86_64.deb"
-    arm64_dist = f"{ctx.spec.pn}-{new_ver}_arm64.deb"
-
-    new_eb = pdir / f"{ctx.spec.pn}-{new_ver}.ebuild"
-    shutil.copy2(old_eb, new_eb)
-    for _, eb in ebuilds:
-        if eb != new_eb:
-            eb.unlink()
-
-    write_manifest(
-        pdir / "Manifest",
-        {
-            x64_dist: dist_manifest_line(x64_dist, x64_tmp),
-            arm64_dist: dist_manifest_line(arm64_dist, arm64_tmp),
+    commit_ebuild_bump(
+        ctx,
+        new_ver=new_ver,
+        new_eb_text=old_eb.read_text(encoding="utf-8"),
+        downloaded={
+            f"{ctx.spec.pn}-{new_ver}_x86_64.deb": x64_tmp,
+            f"{ctx.spec.pn}-{new_ver}_arm64.deb": arm64_tmp,
         },
     )
     return new_ver
@@ -175,13 +152,10 @@ def bump_wechat(ctx: BumpContext) -> str:
 
 def bump_qqmusic(ctx: BumpContext) -> str:
     """Bump media-sound/qqmusic using the official static signed URL on y.qq.com/download/download.html."""
-    pdir = ctx.pkg_dir
-    ebuilds = list_release_ebuilds(ctx.repo_root, ctx.spec.pkg)
-    old_ver, old_eb = ebuilds[-1]
-    if re.sub(r"-r[0-9]+$", "", old_ver) == ctx.target_ver:
-        raise BumpSkip(f"{ctx.spec.pkg} already at {ctx.target_ver}")
+    old_ver, old_eb = require_latest_ebuild(ctx)
+    download_page = str(ctx.spec.detect.get("url") or QQMUSIC_DOWNLOAD_PAGE)
 
-    html = http_get_text(QQMUSIC_DOWNLOAD_PAGE)
+    html = http_get_text(download_page)
     m = re.search(
         r"(https://c\.y\.qq\.com/cgi-bin/file_redirect\.fcg\?bid=dldir&file="
         r"ecosfile_plink%2Fmusic_clntupate%2Flinux%2Fother%2Fqqmusic_([0-9]+(?:\.[0-9]+)+)_amd64\.deb"
@@ -202,11 +176,5 @@ def bump_qqmusic(ctx: BumpContext) -> str:
     if f'MY_SIGN="{new_sign}"' not in eb_new:
         raise BumpError("Failed to update MY_SIGN in qqmusic ebuild")
 
-    new_eb = pdir / f"{ctx.spec.pn}-{new_ver}.ebuild"
-    new_eb.write_text(eb_new, encoding="utf-8")
-    for _, eb in ebuilds:
-        if eb != new_eb:
-            eb.unlink()
-
-    write_manifest(pdir / "Manifest", {distname: dist_manifest_line(distname, dl)})
+    commit_ebuild_bump(ctx, new_ver=new_ver, new_eb_text=eb_new, downloaded={distname: dl})
     return new_ver

@@ -17,11 +17,12 @@ This document is the primary operating manual for human maintainers and AI codin
   - `.github/autobump/engine/plugins/` — Registered bump strategies (`pypi`, `github-release`, `cider`, `proton-ge`, `dwproton`, `tencent-qq`, `qqmusic`, `wechat`, `feishu`, `dingtalk`, `wps-office`, `go-vendor`, `rust-vendor`, `rust-crates`, `zig-vendor`, `kernel-xanmod`, `kernel-cachyos`).
   - `overlay.distfiles_repo` (`locez/locez-overlay-distfiles`) — Dedicated public GitHub repo hosting Go/Rust `${P}-deps.tar.xz` tarballs under release tag `${CATEGORY}-${PN}-${PV}`.
   - `.github/autobump/tests/test_engine.py` — Zero-dependency `unittest` suite.
-  - `.github/actions/gentoo-build-test/action.yml` — Reusable Composite Action running real `gentoo/stage3` builds + smoke tests with daily Portage tree cache and weekly CI binpkg cache.
+  - `.github/actions/gentoo-build-test/action.yml` — Reusable Composite Action running real `gentoo/stage3` builds + smoke tests (or full-overlay `mode: health-check`) with daily Portage tree cache and weekly CI binpkg cache.
+  - `.github/actions/ai-repair-flow/action.yml` — Reusable Composite Action encapsulating guarded AI repair -> `pkgcheck` -> `stage3` -> Draft PR & notification.
   - `.github/workflows/`:
     - `pkgcheck.yml` — Unit tests + `pkgcheck --net` on push/PR/weekly.
-    - `build-test.yml` — Real `gentoo/stage3` build & smoke-test for changed packages on PRs and direct pushes to `master` (skipping bot merges; plus manual `workflow_dispatch`).
-    - `autobump.yml` — Scheduled/manual version detection, bump, `pkgcheck`, `stage3` build/smoke-test, auto-merge or deduped failure Issue/Telegram + optional AI Draft PR.
+    - `build-test.yml` — Real `gentoo/stage3` build & smoke-test for changed packages on PRs and direct pushes to `master` (skipping `github-actions[bot]` events; plus manual `workflow_dispatch`).
+    - `autobump.yml` + `_autobump-package.yml` — Scheduled/manual version detection fanning out into per-package reusable pipelines (`bump` -> `pkgcheck` -> `stage3` X64 -> independent ARM64 verification -> `publish-pr`/`merge-pr` or deduped failure Issue/Telegram + `ai-repair-flow`).
     - `python-compat.yml` — Weekly/manual `PYTHON_COMPAT` sync against official Gentoo `profiles/desc/python_targets.desc` (adds latest active `python3_X`, drops EOL targets, verifies via `pkgcheck` + `stage3`, auto-merges on pass).
     - `weekly-health.yml` — Weekly live (`9999`) ebuild tests and kernel ZFS compatibility checks.
     - `build-deps.yml` — Maintainer-triggered (`/build-deps` PR comment or `workflow_dispatch`) Go/Rust `${P}-deps.tar.xz` builder that resolves `__DEPS_TARBALL_URI__` placeholders, skips already-hosted tarballs, verifies via `pkgcheck` + `stage3`, and pushes the updated ebuild + `Manifest` back to the PR.
