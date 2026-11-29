@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from ..common import BumpError, download_file, http_get_text, run
 from .base import BumpContext, commit_ebuild_bump, require_latest_ebuild

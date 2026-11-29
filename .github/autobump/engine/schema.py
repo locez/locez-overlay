@@ -73,7 +73,6 @@ class NotifyConfig:
 class AIRepairConfig:
     enabled: bool = False
     mode: str = "draft-pr"
-    max_attempts: int = 1
     timeout_seconds: int = 7200
     allowed_extra_paths: tuple[str, ...] = ("licenses/",)
     command: str = ""
@@ -282,7 +281,6 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
     ai_repair = AIRepairConfig(
         enabled=bool(ai.get("enabled", False)),
         mode=ai.get("mode", "draft-pr"),
-        max_attempts=int(ai.get("max_attempts", 1)),
         timeout_seconds=ai_timeout,
         allowed_extra_paths=tuple(ai.get("allowed_extra_paths", ("licenses/",))),
         command=ai.get("command", ""),

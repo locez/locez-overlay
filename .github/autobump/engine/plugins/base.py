@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import fnmatch
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
-import fnmatch
 from pathlib import Path
-import re
-from typing import Any, Protocol
+from typing import Protocol
 
 from ..common import (
     BumpError,
@@ -48,7 +48,6 @@ class Strategy(Protocol):
 LocalVersionFn = Callable[[Path, str], str | None]
 CustomDetectFn = Callable[[AutomationConfig, PackageSpec], tuple[str, str] | None]
 GuardAlertFn = Callable[[AutomationConfig, list[str]], tuple[list[dict[str, str]], list[dict[str, str]]]]
-ValidateOptsFn = Callable[[str, dict[str, Any]], None]
 
 
 @dataclass(frozen=True)
@@ -61,7 +60,6 @@ class StrategyPlugin:
     detect: CustomDetectFn | None = None
     guard_type: str = ""
     check_alerts: GuardAlertFn | None = None
-    validate_opts: ValidateOptsFn | None = None
 
 
 def require_latest_ebuild(ctx: BumpContext, *, skip_if_same: bool = True) -> tuple[str, Path]:

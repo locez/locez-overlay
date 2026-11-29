@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ from engine.builder import (
     resolve_target_atom,
 )
 from engine.cli import detect_shared_smoke_dependents, detect_toml_changed_packages, resolve_package_arches
-from engine.common import bump_ebuild_copyright_year, get_local_version, version_key
+from engine.common import BumpError, bump_ebuild_copyright_year, get_local_version, version_key
 from engine.context import FailureContext, _select_latest_ebuild, extract_issue_failure_info
 from engine.deps import (
     DEPS_PLACEHOLDER,
@@ -105,7 +106,6 @@ class TestSchemaAndConfig(unittest.TestCase):
                 )
         herdr_opts = deps_options_from_spec(self.cfg.packages["app-misc/herdr"])
         self.assertEqual(herdr_opts.zig_manifest_dir, "vendor/libghostty-vt")
-        self.assertIn("uucode", set(herdr_opts.zig_deps) | {"uucode"})
         self.assertIn("highway", herdr_opts.zig_deps)
         tsshd_opts = deps_options_from_spec(self.cfg.packages["net-misc/tsshd"])
         self.assertEqual(tsshd_opts.go_build_target, "./cmd/tsshd")
@@ -693,7 +693,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             with (
                 patch("engine.git_pr.run", return_value=subprocess.CompletedProcess(["gh"], 1, "", "err")),
                 patch("engine.git_pr.time.sleep"),
-                self.assertRaises(Exception),
+                self.assertRaises(BumpError),
             ):
                 merge_pr(cfg, pkg="cat/demo", pr_num="42", branch="autobump/cat-demo", max_attempts=2)
 
@@ -873,8 +873,6 @@ SRC_URI="
         # Contract check: Python plugins and Cloudflare Worker must share identical signing constants
         worker_js = REPO_ROOT / ".github" / "worker" / "worker.js"
         if worker_js.is_file():
-            import re
-
             wtext = worker_js.read_text(encoding="utf-8")
             wps_m = re.search(r'const\s+WPS_SECURITY_KEY\s*=\s*"([^"]+)"', wtext)
             qq_m = re.search(r'const\s+QQ_SIGN_API\s*=\s*"([^"]+)"', wtext)

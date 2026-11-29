@@ -16,16 +16,16 @@ strict environment allowlisting and temporary `.git/config` extraheader strippin
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
 import os
-from pathlib import Path
 import re
 import shlex
 import subprocess
 import tempfile
-from typing import Any
 import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
 
 from .builder import render_repair_container_entrypoint
 from .common import BumpError, run
@@ -87,11 +87,7 @@ def validate_allowed_changes(
 ) -> list[str]:
     """Return list of disallowed paths (empty list means all changes are within scope)."""
     allowed_prefixes = (f"{pkg.rstrip('/')}/", *(p.rstrip("/") + "/" for p in allowed_extra_paths))
-    disallowed = []
-    for p in changed_paths:
-        if not any(p.startswith(prefix) for prefix in allowed_prefixes):
-            disallowed.append(p)
-    return disallowed
+    return [p for p in changed_paths if not any(p.startswith(prefix) for prefix in allowed_prefixes)]
 
 
 def collect_merry_container_env(source_env: Mapping[str, str]) -> dict[str, str]:
@@ -128,15 +124,11 @@ def build_isolated_host_env(
     extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build a strict-allowlist environment for host-executed custom repair commands."""
-    env: dict[str, str] = {}
-    for key in _HOST_BASE_ENV_KEYS:
-        val = source_env.get(key)
-        if val:
-            env[key] = val
+    env: dict[str, str] = {key: val for key in _HOST_BASE_ENV_KEYS if (val := source_env.get(key))}
     env["TMPDIR"] = str(tmpdir)
     env.update(collect_merry_container_env(source_env))
-    if source_env.get("AI_REPAIR_API_KEY", "").strip():
-        env["AI_REPAIR_API_KEY"] = source_env["AI_REPAIR_API_KEY"].strip()
+    if api_key := source_env.get("AI_REPAIR_API_KEY", "").strip():
+        env["AI_REPAIR_API_KEY"] = api_key
     if extra_env:
         env.update(extra_env)
     return env
@@ -182,9 +174,9 @@ def render_repair_prompt(
         "Inspect the failure below, fix the package, and verify directly inside this container using `ebuild` / `emerge --usepkg --getbinpkg`."
     )
     smoke_step = (
-        f"4. Run the package smoke test (`bash {smoke_path}`) after installing to confirm end-to-end integration passes."
+        f"Run the package smoke test (`bash {smoke_path}`) after installing to confirm end-to-end integration passes."
         if smoke_path
-        else "4. Verify the installed files/binaries work cleanly after emerging."
+        else "Verify the installed files/binaries work cleanly after emerging."
     )
 
     sections = [
@@ -201,7 +193,7 @@ def render_repair_prompt(
         f"2. Apply the minimal, clean fix strictly within allowed writable paths ({', '.join(allowed)}).",
         "3. If `SRC_URI` or distfiles changed, update the thin `Manifest` (`DIST` entries with `BLAKE2B` + `SHA512`).",
         f"4. Verify the build and tests actually pass inside this container (`emerge --verbose --oneshot --usepkg --getbinpkg --usepkg-exclude={ctx.pkg} ...` or `ebuild` phases).",
-        f"5. {smoke_step[3:]}",
+        f"5. {smoke_step}",
         "6. Leave the repaired files cleanly on disk under `/overlay` (do NOT run `git commit` or `git push`) and summarize the root cause, fix, and verification commands run.",
         "",
         "## Context",
@@ -223,22 +215,10 @@ def render_repair_prompt(
         "```",
     ]
     if ctx.git_diff.strip():
-        sections += [
-            "",
-            "## Current Git Diff",
-            "```diff",
-            ctx.git_diff.strip(),
-            "```",
-        ]
+        sections += ["", "## Current Git Diff", "```diff", ctx.git_diff.strip(), "```"]
     for name, content in ctx.logs.items():
         if content.strip():
-            sections += [
-                "",
-                f"## Log: `{name}`",
-                "```text",
-                content.strip(),
-                "```",
-            ]
+            sections += ["", f"## Log: `{name}`", "```text", content.strip(), "```"]
     return "\n".join(sections) + "\n"
 
 
@@ -344,6 +324,133 @@ def _revert_workspace(repo_root: Path) -> None:
     run(["git", "clean", "-fd"], cwd=repo_root, check=False)
 
 
+def _write_trace(trace_file: Path | None, output: str | bytes | None) -> None:
+    if trace_file is None or not output:
+        return
+    trace_file.parent.mkdir(parents=True, exist_ok=True)
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
+    trace_file.write_text(text, encoding="utf-8")
+
+
+def _run_container_merry(
+    cfg: AutomationConfig,
+    ctx: FailureContext,
+    *,
+    tmp_dir: Path,
+    prompt_path: Path,
+    container_image: str,
+    hot_scene: bool,
+    merry_bin: Path,
+    merry_env: Mapping[str, str],
+    tree_dir: Path | None,
+    binpkg_dir: Path | None,
+    distdir: Path | None,
+    trace_file: Path | None,
+    timeout: int,
+) -> subprocess.CompletedProcess[str] | dict[str, Any]:
+    entry_path = tmp_dir / "run-repair.sh"
+    entry_path.write_text(
+        render_repair_container_entrypoint(cfg, pkg=ctx.pkg, hot_scene=hot_scene),
+        encoding="utf-8",
+    )
+    entry_path.chmod(0o755)
+    docker_cmd, cname, pass_env = build_merry_docker_cmd(
+        cfg,
+        pkg=ctx.pkg,
+        image=container_image,
+        merry_bin=merry_bin,
+        prompt_file=prompt_path,
+        entrypoint_file=entry_path,
+        merry_env=merry_env,
+        tree_dir=tree_dir,
+        binpkg_dir=binpkg_dir,
+        distdir=distdir,
+    )
+    timed_out_stdout: str | bytes | None = None
+    try:
+        proc = subprocess.run(
+            docker_cmd,
+            cwd=str(cfg.repo_root),
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, **pass_env},
+        )
+    except subprocess.TimeoutExpired as exc:
+        subprocess.run(["docker", "rm", "-f", cname], check=False, capture_output=True)
+        timed_out_stdout = exc.stdout
+        proc = None
+    finally:
+        _fix_host_ownership(cfg.repo_root, ctx.pkg, cfg.ai_repair.allowed_extra_paths, container_image)
+
+    if proc is None:
+        _write_trace(trace_file, timed_out_stdout)
+        _revert_workspace(cfg.repo_root)
+        return {
+            "status": "timeout",
+            "pkg": ctx.pkg,
+            **({"trace_file": str(trace_file)} if trace_file else {}),
+            "message": f"Containerized Merry repair timed out after {timeout}s; workspace reverted.",
+        }
+
+    _write_trace(trace_file, proc.stdout)
+    return proc
+
+
+def _run_host_command(
+    cfg: AutomationConfig,
+    ctx: FailureContext,
+    *,
+    cmd_template: str,
+    context_file: Path,
+    tmp_dir: Path,
+    prompt_path: Path,
+    trace_file: Path | None,
+    timeout: int,
+) -> subprocess.CompletedProcess[str] | dict[str, Any]:
+    trace_target = trace_file or (tmp_dir / "ai-trajectory.jsonl")
+    formatted = cmd_template.format(
+        context_file=shlex.quote(str(context_file.resolve())),
+        prompt_file=shlex.quote(str(prompt_path.resolve())),
+        pkg=shlex.quote(ctx.pkg),
+        repo_root=shlex.quote(str(cfg.repo_root.resolve())),
+        trace_file=shlex.quote(str(trace_target.resolve())),
+    )
+    isolated_env = build_isolated_host_env(
+        os.environ,
+        tmpdir=tmp_dir,
+        extra_env={
+            "AUTOBUMP_CONTEXT_FILE": str(context_file.resolve()),
+            "AUTOBUMP_PROMPT_FILE": str(prompt_path.resolve()),
+            "AUTOBUMP_TRACE_FILE": str(trace_target.resolve()),
+            "AUTOBUMP_PKG": ctx.pkg,
+            "AUTOBUMP_REPO_ROOT": str(cfg.repo_root.resolve()),
+        },
+    )
+    try:
+        with _strip_git_extraheader(cfg.repo_root):
+            proc = subprocess.run(
+                formatted,
+                shell=True,
+                cwd=str(cfg.repo_root),
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                env=isolated_env,
+            )
+    except subprocess.TimeoutExpired:
+        _revert_workspace(cfg.repo_root)
+        return {
+            "status": "timeout",
+            "pkg": ctx.pkg,
+            **({"trace_file": str(trace_file)} if trace_file else {}),
+            "message": f"AI repair command timed out after {timeout}s; workspace reverted.",
+        }
+    if trace_file is not None and not trace_file.exists():
+        _write_trace(trace_file, proc.stdout)
+    return proc
+
+
 def run_ai_repair(
     cfg: AutomationConfig,
     context_file: Path,
@@ -378,8 +485,6 @@ def run_ai_repair(
         tmp_dir = Path(tmp)
         prompt_path = tmp_dir / "repair-prompt.md"
         prompt_path.write_text(render_repair_prompt(ctx, cfg, hot_scene=hot_scene), encoding="utf-8")
-        out_trace = trace_file or (tmp_dir / "ai-trajectory.jsonl")
-        out_trace.parent.mkdir(parents=True, exist_ok=True)
 
         if not cmd_template and container_image and merry_bin and merry_bin.is_file():
             merry_env = collect_merry_container_env(os.environ)
@@ -392,97 +497,41 @@ def run_ai_repair(
                         "MERRY_API_KEY / MERRY_API_KEY_FILE)."
                     ),
                 }
-            entry_path = tmp_dir / "run-repair.sh"
-            entry_path.write_text(
-                render_repair_container_entrypoint(cfg, pkg=ctx.pkg, hot_scene=hot_scene),
-                encoding="utf-8",
-            )
-            entry_path.chmod(0o755)
-            docker_cmd, cname, pass_env = build_merry_docker_cmd(
+            outcome = _run_container_merry(
                 cfg,
-                pkg=ctx.pkg,
-                image=container_image,
+                ctx,
+                tmp_dir=tmp_dir,
+                prompt_path=prompt_path,
+                container_image=container_image,
+                hot_scene=hot_scene,
                 merry_bin=merry_bin,
-                prompt_file=prompt_path,
-                entrypoint_file=entry_path,
                 merry_env=merry_env,
                 tree_dir=tree_dir,
                 binpkg_dir=binpkg_dir,
                 distdir=distdir,
+                trace_file=trace_file,
+                timeout=eff_timeout,
             )
-            try:
-                proc = subprocess.run(
-                    docker_cmd,
-                    cwd=str(cfg.repo_root),
-                    text=True,
-                    capture_output=True,
-                    timeout=eff_timeout,
-                    env={**os.environ, **pass_env},
-                )
-            except subprocess.TimeoutExpired as exc:
-                subprocess.run(["docker", "rm", "-f", cname], check=False, capture_output=True)
-                _fix_host_ownership(cfg.repo_root, ctx.pkg, cfg.ai_repair.allowed_extra_paths, container_image)
-                if exc.stdout:
-                    text_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout
-                    out_trace.write_text(text_out, encoding="utf-8")
-                _revert_workspace(cfg.repo_root)
-                return {
-                    "status": "timeout",
-                    "pkg": ctx.pkg,
-                    "trace_file": str(out_trace),
-                    "message": f"Containerized Merry repair timed out after {eff_timeout}s; workspace reverted.",
-                }
-            finally:
-                _fix_host_ownership(cfg.repo_root, ctx.pkg, cfg.ai_repair.allowed_extra_paths, container_image)
-
-            if proc.stdout:
-                out_trace.write_text(proc.stdout, encoding="utf-8")
         elif cmd_template:
-            formatted = cmd_template.format(
-                context_file=shlex.quote(str(context_file.resolve())),
-                prompt_file=shlex.quote(str(prompt_path.resolve())),
-                pkg=shlex.quote(ctx.pkg),
-                repo_root=shlex.quote(str(cfg.repo_root.resolve())),
-                trace_file=shlex.quote(str(out_trace.resolve())),
+            outcome = _run_host_command(
+                cfg,
+                ctx,
+                cmd_template=cmd_template,
+                context_file=context_file,
+                tmp_dir=tmp_dir,
+                prompt_path=prompt_path,
+                trace_file=trace_file,
+                timeout=eff_timeout,
             )
-            isolated_env = build_isolated_host_env(
-                os.environ,
-                tmpdir=tmp_dir,
-                extra_env={
-                    "AUTOBUMP_CONTEXT_FILE": str(context_file.resolve()),
-                    "AUTOBUMP_PROMPT_FILE": str(prompt_path.resolve()),
-                    "AUTOBUMP_TRACE_FILE": str(out_trace.resolve()),
-                    "AUTOBUMP_PKG": ctx.pkg,
-                    "AUTOBUMP_REPO_ROOT": str(cfg.repo_root.resolve()),
-                },
-            )
-            try:
-                with _strip_git_extraheader(cfg.repo_root):
-                    proc = subprocess.run(
-                        formatted,
-                        shell=True,
-                        cwd=str(cfg.repo_root),
-                        text=True,
-                        capture_output=True,
-                        timeout=eff_timeout,
-                        env=isolated_env,
-                    )
-            except subprocess.TimeoutExpired:
-                _revert_workspace(cfg.repo_root)
-                return {
-                    "status": "timeout",
-                    "pkg": ctx.pkg,
-                    "trace_file": str(out_trace),
-                    "message": f"AI repair command timed out after {eff_timeout}s; workspace reverted.",
-                }
-            if proc.stdout and not out_trace.exists():
-                out_trace.write_text(proc.stdout, encoding="utf-8")
         else:
             return {
                 "status": "disabled",
                 "pkg": ctx.pkg,
                 "message": "No AI repair runner configured (provide Merry container + env or AI_REPAIR_CMD).",
             }
+
+    if isinstance(outcome, dict):
+        return outcome
 
     changed = changed_files_in_repo(cfg.repo_root)
     disallowed = validate_allowed_changes(changed, ctx.pkg, cfg.ai_repair.allowed_extra_paths)
@@ -493,14 +542,15 @@ def run_ai_repair(
             f"Disallowed paths modified: {disallowed}. Changes reverted."
         )
 
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+    trace_meta = {"trace_file": str(trace_file)} if trace_file else {}
+    if outcome.returncode != 0:
+        detail = (outcome.stderr or outcome.stdout or "").strip()[-2000:]
         return {
             "status": "failed",
             "pkg": ctx.pkg,
             "changed_files": changed,
-            "trace_file": str(out_trace),
-            "message": f"AI repair exited with {proc.returncode}:\n{detail}",
+            **trace_meta,
+            "message": f"AI repair exited with {outcome.returncode}:\n{detail}",
         }
 
     if not changed:
@@ -508,7 +558,7 @@ def run_ai_repair(
             "status": "no_changes",
             "pkg": ctx.pkg,
             "changed_files": [],
-            "trace_file": str(out_trace),
+            **trace_meta,
             "message": "AI repair completed without making file changes.",
         }
 
@@ -516,6 +566,6 @@ def run_ai_repair(
         "status": "patched",
         "pkg": ctx.pkg,
         "changed_files": changed,
-        "trace_file": str(out_trace),
-        "message": (proc.stdout or "").strip()[-2000:] or f"AI repair modified {len(changed)} file(s).",
+        **trace_meta,
+        "message": (outcome.stdout or "").strip()[-2000:] or f"AI repair modified {len(changed)} file(s).",
     }

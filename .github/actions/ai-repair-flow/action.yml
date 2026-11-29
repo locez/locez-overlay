@@ -179,8 +179,8 @@ runs:
         MERRY_PATH=""
         if command -v merry >/dev/null 2>&1; then
           CANDIDATE="$(command -v merry)"
-          # Only reuse a host merry binary inside Gentoo stage3 if it is statically linked
-          if ! ldd "$CANDIDATE" 2>/dev/null | grep -q '=>'; then
+          # Only reuse a host merry binary inside Gentoo stage3 if it is confirmed statically linked
+          if ldd "$CANDIDATE" 2>&1 | grep -Eq 'statically linked|not a dynamic executable'; then
             MERRY_PATH="$CANDIDATE"
           fi
         fi
