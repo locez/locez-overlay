@@ -123,17 +123,17 @@ jobs:
           issue-number: ${{ github.event_name == 'issue_comment' && github.event.issue.number || '' }}
           force: "true"
           strict: "true"
-          merry-version: ${{ vars.MERRY_VERSION }}
-          merry-model: ${{ vars.MERRY_MODEL }}
-          merry-reasoning-effort: ${{ vars.MERRY_REASONING_EFFORT }}
-          merry-service-tier: ${{ vars.MERRY_SERVICE_TIER }}
-          merry-context-window-tokens: ${{ vars.MERRY_CONTEXT_WINDOW_TOKENS }}
-          merry-provider: ${{ vars.MERRY_PROVIDER }}
-          merry-base-url: ${{ vars.MERRY_BASE_URL }}
-          merry-provider-type: ${{ vars.MERRY_PROVIDER_TYPE }}
-          merry-provider-protocol: ${{ vars.MERRY_PROVIDER_PROTOCOL }}
-          merry-anthropic-api-version: ${{ vars.MERRY_ANTHROPIC_API_VERSION }}
-          merry-anthropic-max-output-tokens: ${{ vars.MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS }}
+          merry-version: ${{ secrets.MERRY_VERSION }}
+          merry-model: ${{ secrets.MERRY_MODEL }}
+          merry-reasoning-effort: ${{ secrets.MERRY_REASONING_EFFORT }}
+          merry-service-tier: ${{ secrets.MERRY_SERVICE_TIER }}
+          merry-context-window-tokens: ${{ secrets.MERRY_CONTEXT_WINDOW_TOKENS }}
+          merry-provider: ${{ secrets.MERRY_PROVIDER }}
+          merry-base-url: ${{ secrets.MERRY_BASE_URL }}
+          merry-provider-type: ${{ secrets.MERRY_PROVIDER_TYPE }}
+          merry-provider-protocol: ${{ secrets.MERRY_PROVIDER_PROTOCOL }}
+          merry-anthropic-api-version: ${{ secrets.MERRY_ANTHROPIC_API_VERSION }}
+          merry-anthropic-max-output-tokens: ${{ secrets.MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS }}
           merry-api-key: ${{ secrets.MERRY_API_KEY }}
           ai-repair-cmd: ${{ secrets.AI_REPAIR_CMD }}
           ai-repair-api-key: ${{ secrets.AI_REPAIR_API_KEY }}

@@ -176,22 +176,11 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        MERRY_PATH=""
-        if command -v merry >/dev/null 2>&1; then
-          CANDIDATE="$(command -v merry)"
-          # Only reuse a host merry binary inside Gentoo stage3 if it is confirmed statically linked
-          if ldd "$CANDIDATE" 2>&1 | grep -Eq 'statically linked|not a dynamic executable'; then
-            MERRY_PATH="$CANDIDATE"
-          fi
-        fi
-        if [ -z "$MERRY_PATH" ]; then
-          MERRY_DIR="${{ runner.temp }}/merry-bin"
-          mkdir -p "$MERRY_DIR"
-          curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh \
-            | MERRY_INSTALL_DIR="$MERRY_DIR" MERRY_VERSION="${{ inputs.merry-version }}" sh
-          MERRY_PATH="${MERRY_DIR}/merry"
-        fi
-        echo "path=${MERRY_PATH}" >> "$GITHUB_OUTPUT"
+        MERRY_DIR="${{ runner.temp }}/merry-bin"
+        mkdir -p "$MERRY_DIR"
+        curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh \
+          | MERRY_INSTALL_DIR="$MERRY_DIR" MERRY_VERSION="${{ inputs.merry-version }}" sh
+        echo "path=${MERRY_DIR}/merry" >> "$GITHUB_OUTPUT"
 
     - name: Prepare fallback Gentoo Portage tree cache (cold repair scene)
       id: cold_tree
