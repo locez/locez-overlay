@@ -16,6 +16,7 @@ from .common import detect_ebuild_arches, get_local_version
 from .context import collect_failure_context
 from .deps import DepsOptions, build_deps_for_package, resolve_packages_deps
 from .detect import detect_updates
+from .git_pr import merge_pr, publish_pr
 from .notify import close_github_failure_issue, extract_log_excerpt, notify_event, parse_issue_meta
 from .plugins import bump_package
 from .python_compat import apply_python_compat_sync, scan_python_compat_updates
@@ -351,6 +352,45 @@ def _cmd_resolve_deps(cfg: AutomationConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_publish_pr(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    pr_body = args.pr_body
+    if args.pr_body_file and Path(args.pr_body_file).is_file():
+        pr_body = Path(args.pr_body_file).read_text(encoding="utf-8", errors="replace")
+    res = publish_pr(
+        cfg,
+        pkg=args.pkg,
+        branch=args.branch,
+        commit_message=args.commit_message,
+        pr_title=args.pr_title,
+        pr_body=pr_body,
+        paths=args.path or None,
+        include_extra_paths=args.include_extra_paths,
+        draft=args.draft,
+        auto_merge=args.auto_merge,
+        close_comment=args.close_comment,
+        merge_notify_title=args.merge_notify_title,
+        run_url=args.run_url,
+    )
+    _emit(res, args.result_file)
+    return 0
+
+
+def _cmd_merge_pr(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    res = merge_pr(
+        cfg,
+        pkg=args.pkg,
+        pr_num=args.pr_num,
+        branch=args.branch,
+        pr_url=args.pr_url,
+        close_comment=args.close_comment,
+        notify_title=args.notify_title,
+        run_url=args.run_url,
+        max_attempts=args.max_attempts,
+    )
+    _emit(res, args.result_file)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Generic Gentoo overlay automation engine")
     parser.add_argument("--repo", help="Path to overlay root (auto-detected if omitted)")
@@ -475,6 +515,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-upload", action="store_true", help="Build locally without uploading to distfiles_repo")
     p.add_argument("--result-file")
     p.set_defaults(func=_cmd_resolve_deps)
+
+    p = sub.add_parser("publish-pr", help="Commit changes on a branch, upsert a PR, and optionally auto-merge")
+    p.add_argument("--pkg", required=True)
+    p.add_argument("--branch", required=True)
+    p.add_argument("--commit-message", required=True)
+    p.add_argument("--pr-title", required=True)
+    p.add_argument("--pr-body", default="")
+    p.add_argument("--pr-body-file", default="")
+    p.add_argument("--path", action="append", default=[], help="Explicit repo-relative path(s) to stage (defaults to --pkg)")
+    p.add_argument("--include-extra-paths", action="store_true", help="Also stage ai_repair.allowed_extra_paths if present")
+    p.add_argument("--draft", action="store_true")
+    p.add_argument("--auto-merge", action="store_true")
+    p.add_argument("--close-comment", default="", help="Optional issue close comment (supports {pr_num} placeholder)")
+    p.add_argument("--merge-notify-title", default="")
+    p.add_argument("--run-url", default="")
+    p.add_argument("--result-file")
+    p.set_defaults(func=_cmd_publish_pr)
+
+    p = sub.add_parser("merge-pr", help="Squash-merge an open PR with rebase retries, issue closure, and notification")
+    p.add_argument("--pkg", required=True)
+    p.add_argument("--pr-num", required=True)
+    p.add_argument("--branch", required=True)
+    p.add_argument("--pr-url", default="")
+    p.add_argument("--close-comment", default="")
+    p.add_argument("--notify-title", default="")
+    p.add_argument("--run-url", default="")
+    p.add_argument("--max-attempts", type=int, default=5)
+    p.add_argument("--result-file")
+    p.set_defaults(func=_cmd_merge_pr)
 
     return parser
 

@@ -25,69 +25,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Prepare Gentoo Portage tree cache key
-        id: tree_cache
-        run: |
-          DAY="$(date -u +%Y-%m-%d)"
-          TREE_DIR="${{ runner.temp }}/gentoo-health-tree"
-          mkdir -p "$TREE_DIR"
-          echo "tree_dir=${TREE_DIR}" >> "$GITHUB_OUTPUT"
-          echo "tree_key=gentoo-tree-v1-${DAY}" >> "$GITHUB_OUTPUT"
-
-      - name: Restore daily Gentoo Portage tree cache
-        id: restore_tree
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ steps.tree_cache.outputs.tree_dir }}
-          key: ${{ steps.tree_cache.outputs.tree_key }}
-
       - name: Run full-overlay dep-resolve sweep & signer URL probes in Gentoo stage3
         id: health
         continue-on-error: true
-        run: |
-          set -euo pipefail
-          LOG_DIR="${{ runner.temp }}/health-logs"
-          TREE_DIR="${{ steps.tree_cache.outputs.tree_dir }}"
-          mkdir -p "$LOG_DIR" "$TREE_DIR"
-
-          SCRIPT_PATH="${{ runner.temp }}/overlay-health.sh"
-          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-health-script \
-            --overlay-mount /overlay \
-            --log-dir /health-logs \
-            --out "$SCRIPT_PATH"
-
-          IMAGE="$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py config-info | jq -r '.build.stage3_image')"
-
-          set +e
-          docker run --rm \
-            -v "${{ github.workspace }}:/overlay:ro" \
-            -v "${SCRIPT_PATH}:/run-health.sh:ro" \
-            -v "${LOG_DIR}:/health-logs" \
-            -v "${TREE_DIR}:/var/db/repos/gentoo" \
-            "$IMAGE" \
-            bash /run-health.sh 2>&1 | tee "${LOG_DIR}/console.log"
-          EXIT_CODE="${PIPESTATUS[0]}"
-          set -e
-
-          if [ "$(id -u)" -ne 0 ]; then
-            sudo -n chown -R "$(id -u):$(id -g)" "$TREE_DIR" "$LOG_DIR" 2>/dev/null \
-              || docker run --rm -v "${TREE_DIR}:/t" -v "${LOG_DIR}:/l" "$IMAGE" chown -R "$(id -u):$(id -g)" /t /l 2>/dev/null \
-              || true
-          fi
-          if [ "${{ steps.restore_tree.outputs.cache-hit }}" != "true" ] && [ -d "${TREE_DIR}/metadata" ]; then
-            echo "save_tree=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "save_tree=false" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$EXIT_CODE"
-
-      - name: Save daily Gentoo Portage tree cache
-        if: always() && steps.health.outputs.save_tree == 'true'
-        uses: actions/cache/save@v6
-        continue-on-error: true
+        uses: ./.github/actions/gentoo-build-test
         with:
-          path: ${{ steps.tree_cache.outputs.tree_dir }}
-          key: ${{ steps.tree_cache.outputs.tree_key }}
+          mode: health-check
+          log-dir: ${{ runner.temp }}/health-logs
 
       - name: Upload health check logs on failure
         if: steps.health.outcome != 'success'
@@ -111,6 +55,7 @@ jobs:
             --pkg "overlay/health" \
             --title "Weekly dep-resolve / URL signer health check failed" \
             --detail "$TAIL" \
+            --stage "weekly-health" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           exit 1
 
@@ -193,5 +138,6 @@ jobs:
             --pkg "${{ matrix.pkg }}" \
             --title "9999 live ebuild build/test failed (${{ matrix.arch }})" \
             --detail "$TAIL" \
+            --stage "weekly-live" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           exit 1

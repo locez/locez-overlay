@@ -46,20 +46,16 @@ def _render_smoke_block(
     return block
 
 
-def render_container_test_script(
+def _render_portage_bootstrap(
     cfg: AutomationConfig,
-    spec: PackageSpec,
     *,
-    atom: str,
-    overlay_mount: str = "/overlay",
-    log_dir: str = "/build-logs",
-    python_target: str = "",
-) -> str:
-    """Generate a self-contained bash script to run inside gentoo/stage3."""
-    mode = spec.build.mode
+    overlay_mount: str,
+    log_dir: str,
+    extra_dirs: tuple[str, ...] = (),
+    make_conf_lines: tuple[str, ...] = (),
+) -> list[str]:
+    """Render shared Gentoo stage3 bootstrap (arch detection, tree, profile, overlay, binhost, make.conf)."""
     repo_name = cfg.overlay.name
-    pkg = spec.pkg
-    use_sets = spec.build.effective_use_sets()
 
     binhost_lines: list[str] = []
     if cfg.build.use_binhost:
@@ -77,16 +73,6 @@ def render_container_test_script(
             "BINHOST",
         ]
 
-    # Note: omit explicit --binpkg-respect-use=y (already default for --usepkg/--getbinpkg);
-    # passing it explicitly causes Portage to disable --autounmask-use.
-    emerge_common_opts = (
-        '--verbose --quiet-build=y --oneshot --jobs="${NPROC}" --load-average="${NPROC}"'
-        f" --usepkg --usepkg-exclude={shlex.quote(pkg)} --buildpkg-exclude={shlex.quote(pkg)}"
-        " --binpkg-changed-deps=y"
-    )
-    if cfg.build.use_binhost:
-        emerge_common_opts += " --getbinpkg"
-
     profile_lines: list[str] = []
     if cfg.build.profile:
         profile_lines = [
@@ -94,6 +80,14 @@ def render_container_test_script(
             'PROFILE="${PROFILE/\\/amd64\\///${GENTOO_ARCH}/}"',
             'eselect profile set "${PROFILE}"',
         ]
+
+    base_dirs = (
+        shlex.quote(log_dir),
+        "/etc/portage/repos.conf",
+        "/etc/portage/package.accept_keywords",
+        "/etc/portage/package.use",
+        *extra_dirs,
+    )
 
     lines = [
         "#!/usr/bin/env bash",
@@ -103,8 +97,7 @@ def render_container_test_script(
         '  aarch64) GENTOO_ARCH="arm64"; BINHOST_SUBARCH="arm64" ;;',
         '  *)       GENTOO_ARCH="$(uname -m)"; BINHOST_SUBARCH="$(uname -m)" ;;',
         "esac",
-        f"mkdir -p {shlex.quote(log_dir)} /var/cache/binpkgs /var/cache/distfiles/git3-src /etc/portage/repos.conf /etc/portage/package.accept_keywords /etc/portage/package.use /etc/portage/env /etc/portage/package.env",
-        "chown -R portage:portage /var/cache/distfiles",
+        f"mkdir -p {' '.join(base_dirs)}",
         "",
         "# 1. Configure main gentoo tree, profile + mounted overlay",
         "if [[ ! -d /var/db/repos/gentoo/metadata ]]; then",
@@ -119,14 +112,59 @@ def render_container_test_script(
         "REPO",
         *binhost_lines,
         "",
-        "# 2. Global CI Portage settings (accept keywords/licenses, CI binpkg cache, logs)",
-        "NPROC=$(nproc)",
+        "# 2. Global CI Portage settings",
         "cat >> /etc/portage/make.conf <<'MAKECONF'",
         'ACCEPT_LICENSE="*"',
         'CONFIG_PROTECT="-*"',
-        'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature buildpkg parallel-fetch parallel-install qa-unresolved-soname-deps"',
-        f"PORTAGE_LOGDIR={shlex.quote(log_dir)}",
+        *make_conf_lines,
         "MAKECONF",
+        f'echo "*/*::{repo_name} ~${{GENTOO_ARCH}}" > /etc/portage/package.accept_keywords/overlay',
+    ]
+    return lines
+
+
+def render_container_test_script(
+    cfg: AutomationConfig,
+    spec: PackageSpec,
+    *,
+    atom: str,
+    overlay_mount: str = "/overlay",
+    log_dir: str = "/build-logs",
+    python_target: str = "",
+) -> str:
+    """Generate a self-contained bash script to run inside gentoo/stage3."""
+    mode = spec.build.mode
+    pkg = spec.pkg
+    use_sets = spec.build.effective_use_sets()
+
+    # Note: omit explicit --binpkg-respect-use=y (already default for --usepkg/--getbinpkg);
+    # passing it explicitly causes Portage to disable --autounmask-use.
+    emerge_common_opts = (
+        '--verbose --quiet-build=y --oneshot --jobs="${NPROC}" --load-average="${NPROC}"'
+        f" --usepkg --usepkg-exclude={shlex.quote(pkg)} --buildpkg-exclude={shlex.quote(pkg)}"
+        " --binpkg-changed-deps=y"
+    )
+    if cfg.build.use_binhost:
+        emerge_common_opts += " --getbinpkg"
+
+    lines = _render_portage_bootstrap(
+        cfg,
+        overlay_mount=overlay_mount,
+        log_dir=log_dir,
+        extra_dirs=(
+            "/var/cache/binpkgs",
+            "/var/cache/distfiles/git3-src",
+            "/etc/portage/env",
+            "/etc/portage/package.env",
+        ),
+        make_conf_lines=(
+            'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature buildpkg parallel-fetch parallel-install qa-unresolved-soname-deps"',
+            f"PORTAGE_LOGDIR={shlex.quote(log_dir)}",
+        ),
+    )
+    lines += [
+        "chown -R portage:portage /var/cache/distfiles",
+        "NPROC=$(nproc)",
         'echo "MAKEOPTS=\\"-j${NPROC}\\"" >> /etc/portage/make.conf',
         "",
         "# Refresh local CI binpkg index if restored from cache",
@@ -134,14 +172,13 @@ def render_container_test_script(
         "  emaint binhost --fix >/dev/null 2>&1 || true",
         "fi",
         "",
-        "# Accept ~arch for overlay packages and ** for live ebuilds being tested",
-        f'echo "*/*::{repo_name} ~${{GENTOO_ARCH}}" > /etc/portage/package.accept_keywords/overlay',
+        "# Accept ** for live ebuilds being tested",
         f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
         "echo 'FEATURES=\"test\"' > /etc/portage/env/run-tests.conf",
         "",
         "# Capture temp build.log into mounted log_dir on failure",
         "trap '",
-        f"  for f in /var/tmp/portage/*/*/temp/build.log; do",
+        "  for f in /var/tmp/portage/*/*/temp/build.log; do",
         f'    [[ -f "$f" ]] && cp -a "$f" {shlex.quote(log_dir)}/build.log || true',
         "  done",
         "' ERR",
@@ -220,58 +257,15 @@ def render_health_check_script(
 ) -> str:
     """Generate a single-container script that sweeps dep-resolve for all packages & probes signer/upstream URLs."""
     repo_name = cfg.overlay.name
-    profile_lines: list[str] = []
-    if cfg.build.profile:
-        profile_lines = [
-            f"PROFILE={shlex.quote(cfg.build.profile)}",
-            'PROFILE="${PROFILE/\\/amd64\\///${GENTOO_ARCH}/}"',
-            'eselect profile set "${PROFILE}"',
-        ]
+    emerge_binpkg_opts = "--usepkg --getbinpkg --binpkg-changed-deps=y" if cfg.build.use_binhost else ""
 
-    binhost_lines: list[str] = []
-    emerge_binpkg_opts = ""
-    if cfg.build.use_binhost:
-        binhost_lines = [
-            f"BINHOST_URI={shlex.quote(cfg.build.binhost_uri)}",
-            'if [[ "${GENTOO_ARCH}" != "amd64" ]]; then',
-            '  BINHOST_URI="${BINHOST_URI/\\/amd64\\/binpackages\\///${GENTOO_ARCH}/binpackages/}"',
-            '  BINHOST_URI="${BINHOST_URI/\\/x86-64\\///${BINHOST_SUBARCH}/}"',
-            "fi",
-            "mkdir -p /etc/portage/binrepos.conf",
-            "cat > /etc/portage/binrepos.conf/gentoobinhost.conf <<BINHOST",
-            "[gentoobinhost]",
-            "priority = 1",
-            "sync-uri = ${BINHOST_URI}",
-            "BINHOST",
-        ]
-        emerge_binpkg_opts = "--usepkg --getbinpkg --binpkg-changed-deps=y"
-
-    lines = [
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
-        'case "$(uname -m)" in',
-        '  x86_64)  GENTOO_ARCH="amd64"; BINHOST_SUBARCH="x86-64" ;;',
-        '  aarch64) GENTOO_ARCH="arm64"; BINHOST_SUBARCH="arm64" ;;',
-        '  *)       GENTOO_ARCH="$(uname -m)"; BINHOST_SUBARCH="$(uname -m)" ;;',
-        "esac",
-        f"mkdir -p {shlex.quote(log_dir)} /etc/portage/repos.conf /etc/portage/package.accept_keywords /etc/portage/package.use",
-        "if [[ ! -d /var/db/repos/gentoo/metadata ]]; then",
-        "  emerge-webrsync -q",
-        "fi",
-        *profile_lines,
-        f"cat > /etc/portage/repos.conf/{repo_name}.conf <<'REPO'",
-        f"[{repo_name}]",
-        f"location = {overlay_mount}",
-        "priority = 100",
-        "auto-sync = no",
-        "REPO",
-        *binhost_lines,
-        "cat >> /etc/portage/make.conf <<'MAKECONF'",
-        'ACCEPT_LICENSE="*"',
-        'CONFIG_PROTECT="-*"',
-        'FEATURES="${FEATURES} -binpkg-request-signature"',
-        "MAKECONF",
-        f'echo "*/*::{repo_name} ~${{GENTOO_ARCH}}" > /etc/portage/package.accept_keywords/overlay',
+    lines = _render_portage_bootstrap(
+        cfg,
+        overlay_mount=overlay_mount,
+        log_dir=log_dir,
+        make_conf_lines=('FEATURES="${FEATURES} -binpkg-request-signature"',),
+    )
+    lines += [
         "FAILURES=()",
         "",
         "echo '=== [1/2] Full-overlay dependency resolution sweep ==='",

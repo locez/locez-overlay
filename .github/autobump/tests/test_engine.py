@@ -38,6 +38,7 @@ from engine.deps import (
     vendor_zig_deps,
 )
 from engine.detect import filter_throttled_updates
+from engine.git_pr import merge_pr, publish_pr
 from engine.notify import extract_log_excerpt, format_issue_meta, format_telegram_event, parse_issue_meta
 from engine.plugins import PLUGINS, STRATEGIES
 from engine.plugins.base import BumpContext
@@ -386,6 +387,93 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         deps = detect_shared_smoke_dependents(REPO_ROOT, {"proton-compat.sh"})
         self.assertIn("app-emulation/proton-ge-bin", deps)
         self.assertIn("app-emulation/dwproton-bin", deps)
+
+    def test_publish_pr_and_merge_pr_flow(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir = root / "cat" / "demo"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "demo-1.0.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+
+            cfg = AutomationConfig(
+                repo_root=root,
+                overlay=OverlayConfig(name="test", repository="org/test", base_branch="master", maintainer="me"),
+                build=load_config(REPO_ROOT).build,
+                notify=load_config(REPO_ROOT).notify,
+                ai_repair=load_config(REPO_ROOT).ai_repair,
+                packages={},
+            )
+
+            commands: list[list[str]] = []
+            merge_calls = {"n": 0}
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                commands.append(cmd)
+                if cmd[:3] == ["git", "diff", "--cached"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                if cmd[:3] == ["gh", "pr", "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, "[]", "")
+                if cmd[:3] == ["gh", "pr", "create"]:
+                    return subprocess.CompletedProcess(cmd, 0, "https://github.com/org/test/pull/42\n", "")
+                if cmd[:3] == ["gh", "pr", "merge"]:
+                    merge_calls["n"] += 1
+                    rc = 1 if merge_calls["n"] == 1 else 0
+                    return subprocess.CompletedProcess(cmd, rc, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch("engine.git_pr.run", side_effect=fake_run),
+                patch("engine.git_pr.time.sleep") as sleep_mock,
+                patch("engine.git_pr.close_github_failure_issue") as close_mock,
+                patch("engine.git_pr.notify_event") as notify_mock,
+            ):
+                res = publish_pr(
+                    cfg,
+                    pkg="cat/demo",
+                    branch="autobump/cat-demo",
+                    commit_message="cat/demo: bump 0.9 -> 1.0",
+                    pr_title="cat/demo: bump 0.9 -> 1.0",
+                    pr_body="body",
+                    auto_merge=True,
+                    close_comment="Resolved via PR #{pr_num}.",
+                    merge_notify_title="0.9 -> 1.0 merged",
+                    run_url="https://example.invalid/run/1",
+                )
+
+            self.assertEqual(res["status"], "merged")
+            self.assertEqual(res["pr_num"], "42")
+            self.assertEqual(merge_calls["n"], 2)
+            sleep_mock.assert_called_once_with(3)
+            self.assertIn(["git", "rebase", "origin/master"], commands)
+            close_mock.assert_called_once_with(cfg, "cat/demo", "Resolved via PR #42.")
+            notify_mock.assert_called_once()
+
+            # Draft PR must never call gh pr merge even if auto_merge=True
+            commands.clear()
+            with patch("engine.git_pr.run", side_effect=fake_run):
+                draft_res = publish_pr(
+                    cfg,
+                    pkg="cat/demo",
+                    branch="ai-fix/cat-demo",
+                    commit_message="cat/demo: AI fix",
+                    pr_title="[AI Draft] cat/demo",
+                    pr_body="draft",
+                    draft=True,
+                    auto_merge=True,
+                )
+            self.assertEqual(draft_res["status"], "opened")
+            self.assertTrue(any("--draft" in c for c in commands))
+            self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in commands))
+
+            # Direct merge_pr exhaustion raises BumpError
+            with (
+                patch("engine.git_pr.run", return_value=subprocess.CompletedProcess(["gh"], 1, "", "err")),
+                patch("engine.git_pr.time.sleep"),
+                self.assertRaises(Exception),
+            ):
+                merge_pr(cfg, pkg="cat/demo", pr_num="42", branch="autobump/cat-demo", max_attempts=2)
 
     def test_cli_config_info_and_live_packages(self) -> None:
         info = json.loads(

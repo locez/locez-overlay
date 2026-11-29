@@ -51,12 +51,11 @@ concurrency:
 
 jobs:
   plan:
+    # Bot-authored PRs/merges (autobump, python-compat, ai-fix) already ran pkgcheck + stage3
+    # in their originating workflow; human edits to those PRs still trigger full build-test.
     if: >
-      (github.event_name != 'pull_request' ||
-       (!startsWith(github.head_ref, 'autobump/') &&
-        !startsWith(github.head_ref, 'python-compat/'))) &&
-      (github.event_name != 'push' ||
-       github.actor != 'github-actions[bot]')
+      (github.event_name != 'pull_request' || github.actor != 'github-actions[bot]') &&
+      (github.event_name != 'push' || github.actor != 'github-actions[bot]')
     # Trusted events (push/workflow_dispatch/workflow_call/same-repo PR) run on self-hosted;
     # untrusted external fork PRs always stay on ephemeral GitHub-hosted runners.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJson('["self-hosted","Linux","X64"]') || 'ubuntu-latest' }}

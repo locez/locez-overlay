@@ -1,10 +1,15 @@
 name: "Gentoo Stage3 Build & Smoke Test"
-description: "Render and execute a Gentoo stage3 + official binhost + CI binpkg cache emerge & smoke_test for a single overlay package"
+description: "Render and execute a Gentoo stage3 build/smoke-test (single package) or full-overlay health check with daily Portage tree & weekly CI binpkg caches"
 
 inputs:
+  mode:
+    description: "Execution mode: build-test (single package) or health-check (full overlay dep-resolve + URL probes)"
+    required: false
+    default: "build-test"
   package:
-    description: "Package atom (category/name)"
-    required: true
+    description: "Package atom (category/name); required when mode is build-test"
+    required: false
+    default: ""
   live:
     description: "Build 9999 live ebuild"
     required: false
@@ -14,7 +19,7 @@ inputs:
     required: false
     default: ""
   log-dir:
-    description: "Host directory where build logs and console.log are written"
+    description: "Host directory where build/health logs and console.log are written"
     required: false
     default: "/tmp/build-logs"
   distdir:
@@ -30,6 +35,7 @@ runs:
   using: "composite"
   steps:
     - name: Free runner disk space for large builds
+      if: inputs.mode == 'build-test'
       shell: bash
       run: |
         if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
@@ -57,6 +63,7 @@ runs:
         PY_TAG="${{ inputs.python-target }}"
         [ -z "$PY_TAG" ] && PY_TAG="default"
         PKG_SLUG="$(echo '${{ inputs.package }}' | tr '/:' '--')"
+        [ -z "$PKG_SLUG" ] && PKG_SLUG="overlay-health"
 
         CACHE_ROOT="${{ runner.temp }}/gentoo-cache"
         mkdir -p "${CACHE_ROOT}/gentoo-tree" "${CACHE_ROOT}/binpkgs"
@@ -76,6 +83,7 @@ runs:
         key: ${{ steps.cache_keys.outputs.tree_key }}
 
     - name: Restore weekly Gentoo CI binpkg cache
+      if: inputs.mode == 'build-test'
       id: restore_binpkgs
       uses: actions/cache/restore@v6
       with:
@@ -84,56 +92,67 @@ runs:
         restore-keys: |
           ${{ steps.cache_keys.outputs.binpkg_prefix }}
 
-    - name: Render and run Gentoo stage3 build & smoke test
+    - name: Render and run Gentoo stage3 container script
       id: build
       shell: bash
       run: |
         set -euo pipefail
+        MODE="${{ inputs.mode }}"
         LOG_DIR="${{ inputs.log-dir }}"
         CACHE_ROOT="${{ steps.cache_keys.outputs.cache_root }}"
         TREE_DIR="${{ steps.cache_keys.outputs.tree_dir }}"
         BINPKG_DIR="${{ steps.cache_keys.outputs.binpkg_dir }}"
         mkdir -p "$LOG_DIR" "$TREE_DIR" "$BINPKG_DIR"
 
-        BEFORE_BINPKGS="$(find "$BINPKG_DIR" -name '*.gpkg.tar' 2>/dev/null | wc -l)"
-
-        LIVE_FLAG=""
-        if [ "${{ inputs.live }}" = "true" ]; then
-          LIVE_FLAG="--live"
-        fi
-        PY_ARGS=()
-        if [ -n "${{ inputs.python-target }}" ]; then
-          PY_ARGS=(--python-target "${{ inputs.python-target }}")
+        BEFORE_BINPKGS=0
+        if [ "$MODE" = "build-test" ]; then
+          BEFORE_BINPKGS="$(find "$BINPKG_DIR" -name '*.gpkg.tar' 2>/dev/null | wc -l)"
         fi
 
-        SCRIPT_PATH="$(mktemp "${{ runner.temp }}/gentoo-build-test.XXXXXX.sh")"
+        SCRIPT_PATH="$(mktemp "${{ runner.temp }}/gentoo-${MODE}.XXXXXX.sh")"
         trap 'rm -f "$SCRIPT_PATH"' EXIT
 
-        python3 .github/autobump/main.py render-build-script \
-          --pkg "${{ inputs.package }}" \
-          $LIVE_FLAG \
-          "${PY_ARGS[@]}" \
-          --overlay-mount /overlay \
-          --log-dir /build-logs \
-          --out "$SCRIPT_PATH"
+        DOCKER_MOUNTS=(
+          -v "${{ github.workspace }}:/overlay:ro"
+          -v "${SCRIPT_PATH}:/run-gentoo.sh:ro"
+          -v "${TREE_DIR}:/var/db/repos/gentoo"
+        )
 
-        IMAGE="$(python3 .github/autobump/main.py config-info | python3 -c 'import json, sys; print(json.load(sys.stdin)["build"]["stage3_image"])')"
+        if [ "$MODE" = "health-check" ]; then
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-health-script \
+            --overlay-mount /overlay \
+            --log-dir /health-logs \
+            --out "$SCRIPT_PATH"
+          DOCKER_MOUNTS+=(-v "${LOG_DIR}:/health-logs")
+        else
+          LIVE_FLAG=""
+          [ "${{ inputs.live }}" = "true" ] && LIVE_FLAG="--live"
+          PY_ARGS=()
+          [ -n "${{ inputs.python-target }}" ] && PY_ARGS=(--python-target "${{ inputs.python-target }}")
 
-        DISTDIR_MOUNT=()
-        if [ -n "${{ inputs.distdir }}" ] && [ -d "${{ inputs.distdir }}" ]; then
-          DISTDIR_MOUNT=(-v "${{ inputs.distdir }}:/var/cache/distfiles")
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-build-script \
+            --pkg "${{ inputs.package }}" \
+            $LIVE_FLAG \
+            "${PY_ARGS[@]}" \
+            --overlay-mount /overlay \
+            --log-dir /build-logs \
+            --out "$SCRIPT_PATH"
+          DOCKER_MOUNTS+=(
+            -v "${LOG_DIR}:/build-logs"
+            -v "${BINPKG_DIR}:/var/cache/binpkgs"
+          )
+          if [ -n "${{ inputs.distdir }}" ] && [ -d "${{ inputs.distdir }}" ]; then
+            DOCKER_MOUNTS+=(-v "${{ inputs.distdir }}:/var/cache/distfiles")
+          fi
         fi
+
+        IMAGE="$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py config-info | python3 -c 'import json, sys; print(json.load(sys.stdin)["build"]["stage3_image"])')"
 
         set +e
         docker run --rm \
-          -v "${{ github.workspace }}:/overlay:ro" \
-          -v "${SCRIPT_PATH}:/run-build-test.sh:ro" \
-          -v "${LOG_DIR}:/build-logs" \
-          -v "${TREE_DIR}:/var/db/repos/gentoo" \
-          -v "${BINPKG_DIR}:/var/cache/binpkgs" \
-          "${DISTDIR_MOUNT[@]}" \
+          "${DOCKER_MOUNTS[@]}" \
           "$IMAGE" \
-          bash /run-build-test.sh 2>&1 | tee "${LOG_DIR}/console.log"
+          bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
         DOCKER_EXIT="${PIPESTATUS[0]}"
         set -e
 
@@ -146,8 +165,8 @@ runs:
 
         # Ensure runner user owns cached files created by root inside Docker
         if [ "$(id -u)" -ne 0 ]; then
-          sudo -n chown -R "$(id -u):$(id -g)" "$CACHE_ROOT" 2>/dev/null \
-            || docker run --rm -v "${CACHE_ROOT}:/cache-fix" "$IMAGE" chown -R "$(id -u):$(id -g)" /cache-fix 2>/dev/null \
+          sudo -n chown -R "$(id -u):$(id -g)" "$CACHE_ROOT" "$LOG_DIR" 2>/dev/null \
+            || docker run --rm -v "${CACHE_ROOT}:/cache-fix" -v "${LOG_DIR}:/log-fix" "$IMAGE" chown -R "$(id -u):$(id -g)" /cache-fix /log-fix 2>/dev/null \
             || true
         fi
 
@@ -157,11 +176,15 @@ runs:
           echo "save_tree=false" >> "$GITHUB_OUTPUT"
         fi
 
-        AFTER_BINPKGS="$(find "$BINPKG_DIR" -name '*.gpkg.tar' 2>/dev/null | wc -l)"
-        BINPKG_MB="$(du -sm "$BINPKG_DIR" | awk '{print $1}')"
-        echo "CI binpkg cache: ${BEFORE_BINPKGS} -> ${AFTER_BINPKGS} packages (${BINPKG_MB} MiB)"
-        if [ "$AFTER_BINPKGS" -gt "$BEFORE_BINPKGS" ] && [ "$BINPKG_MB" -le 4096 ]; then
-          echo "save_binpkgs=true" >> "$GITHUB_OUTPUT"
+        if [ "$MODE" = "build-test" ]; then
+          AFTER_BINPKGS="$(find "$BINPKG_DIR" -name '*.gpkg.tar' 2>/dev/null | wc -l)"
+          BINPKG_MB="$(du -sm "$BINPKG_DIR" | awk '{print $1}')"
+          echo "CI binpkg cache: ${BEFORE_BINPKGS} -> ${AFTER_BINPKGS} packages (${BINPKG_MB} MiB)"
+          if [ "$AFTER_BINPKGS" -gt "$BEFORE_BINPKGS" ] && [ "$BINPKG_MB" -le 4096 ]; then
+            echo "save_binpkgs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "save_binpkgs=false" >> "$GITHUB_OUTPUT"
+          fi
         else
           echo "save_binpkgs=false" >> "$GITHUB_OUTPUT"
         fi
@@ -177,7 +200,7 @@ runs:
         key: ${{ steps.cache_keys.outputs.tree_key }}
 
     - name: Save weekly Gentoo CI binpkg cache
-      if: always() && steps.build.outputs.save_binpkgs == 'true'
+      if: always() && inputs.mode == 'build-test' && steps.build.outputs.save_binpkgs == 'true'
       uses: actions/cache/save@v6
       continue-on-error: true
       with:

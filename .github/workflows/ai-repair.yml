@@ -45,19 +45,28 @@ jobs:
 
       - name: Parse target package & prepare FailureContext
         id: prep
+        env:
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
+          set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             PKG="${{ inputs.package }}"
+            LOCAL_VER="unknown"
             TARGET="${{ inputs.target_ver }}"
             SUMMARY="${{ inputs.summary }}"
           else
-            TITLE="${{ github.event.issue.title }}"
-            PKG=$(echo "$TITLE" | sed -nE 's/^\[[^]]+\]\s+([a-z0-9_-]+\/[a-zA-Z0-9_+-]+).*/\1/p')
-            TARGET=""
-            SUMMARY="Triggered via /ai-fix on issue #${{ github.event.issue.number }}: ${TITLE}"
+            printf '%s' "$ISSUE_BODY" > "${{ runner.temp }}/issue-body.md"
+            META=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py parse-issue-meta \
+              --title "$ISSUE_TITLE" \
+              --body-file "${{ runner.temp }}/issue-body.md")
+            PKG=$(echo "$META" | jq -r '.pkg // empty')
+            LOCAL_VER=$(echo "$META" | jq -r '.local_ver // "unknown"')
+            TARGET=$(echo "$META" | jq -r '.target_ver // empty')
+            SUMMARY="Triggered via /ai-fix on issue #${{ github.event.issue.number }}: ${ISSUE_TITLE}"
           fi
           if [ -z "$PKG" ]; then
-            echo "Could not determine package name from issue title" >&2
+            echo "Could not determine package name from issue metadata or title" >&2
             exit 1
           fi
           SLUG="${PKG//\//-}"
@@ -65,75 +74,36 @@ jobs:
           echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
 
-          python3 .github/autobump/main.py collect-context \
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
             --pkg "$PKG" \
             --stage "manual-ai-fix" \
+            --local-ver "${LOCAL_VER:-unknown}" \
             --target-ver "${TARGET:-latest}" \
             --summary "$SUMMARY" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --out "${{ runner.temp }}/failure-context.json"
 
-      - name: Run pluggable AI repair runner
-        id: repair
-        env:
-          AI_REPAIR_CMD: ${{ secrets.AI_REPAIR_CMD }}
-          AI_REPAIR_API_KEY: ${{ secrets.AI_REPAIR_API_KEY }}
-        run: |
-          python3 .github/autobump/main.py ai-repair \
-            --context "${{ runner.temp }}/failure-context.json" \
-            --result-file "${{ runner.temp }}/ai-result.json"
-          STATUS=$(jq -r '.status' "${{ runner.temp }}/ai-result.json")
-          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
-
-      - name: Verify AI patch with pkgcheck
-        if: steps.repair.outputs.status == 'patched'
-        uses: pkgcore/pkgcheck-action@v1
-        with:
-          args: --exit error ${{ steps.prep.outputs.pkg }}
-
-      - name: Verify AI patch in Gentoo stage3
-        if: steps.repair.outputs.status == 'patched'
-        uses: ./.github/actions/gentoo-build-test
+      - name: Run guarded AI repair, verify & open Draft PR
+        uses: ./.github/actions/ai-repair-flow
         with:
           package: ${{ steps.prep.outputs.pkg }}
+          context-file: ${{ runner.temp }}/failure-context.json
+          branch: ai-fix/${{ steps.prep.outputs.slug }}
+          commit-message: "${{ steps.prep.outputs.pkg }}: AI-assisted repair"
+          pr-title: "[AI Draft] ${{ steps.prep.outputs.pkg }}: automated repair"
+          pr-body: |
+            Triggered via `/ai-fix`.
+
+            - File-scope guardrails passed
+            - `pkgcheck` & Gentoo `stage3` build/smoke tests passed
+            - **Manual review required**
+            - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          notify-title: "AI Draft PR ready"
           log-dir: ${{ runner.temp }}/ai-build-logs
-
-      - name: Open Draft PR & notify
-        if: steps.repair.outputs.status == 'patched'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          PKG="${{ steps.prep.outputs.pkg }}"
-          SLUG="${{ steps.prep.outputs.slug }}"
-          BASE=$(python3 .github/autobump/main.py config-info | jq -r '.overlay.base_branch')
-          BRANCH="ai-fix/${SLUG}"
-          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
-          git add -A "$PKG" licenses/ 2>/dev/null || git add -A "$PKG"
-          git commit -m "${PKG}: AI-assisted repair"
-          git push --force origin "$BRANCH"
-
-          PR_URL=$(gh pr create --draft --base "$BASE" --head "$BRANCH" \
-            --title "[AI Draft] ${PKG}: automated repair" \
-            --body "Triggered via \`/ai-fix\`.
-
-          - File-scope guardrails passed
-          - \`pkgcheck\` & Gentoo \`stage3\` build/smoke tests passed
-          - **Manual review required**
-          - Workflow run: ${RUN_URL}")
-
-          if [ "${{ github.event_name }}" = "issue_comment" ]; then
-            gh issue comment "${{ github.event.issue.number }}" --body "🤖 AI repair passed verification and opened Draft PR: ${PR_URL}"
-          fi
-
-          python3 .github/autobump/main.py notify \
-            --event ai_draft_pr \
-            --pkg "$PKG" \
-            --title "AI Draft PR ready" \
-            --pr-url "$PR_URL" \
-            --run-url "$RUN_URL"
+          issue-number: ${{ github.event_name == 'issue_comment' && github.event.issue.number || '' }}
+          strict: "true"
+          ai-repair-cmd: ${{ secrets.AI_REPAIR_CMD }}
+          ai-repair-api-key: ${{ secrets.AI_REPAIR_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}

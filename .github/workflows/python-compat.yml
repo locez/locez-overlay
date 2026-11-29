@@ -90,7 +90,7 @@ jobs:
           python-target: ${{ matrix.max_target }}
           log-dir: ${{ runner.temp }}/py-build-logs
 
-      - name: Create PR and auto-merge
+      - name: Publish PR and apply merge policy
         id: pr
         if: steps.sync.outputs.status == 'updated' && steps.pkgcheck.outcome == 'success' && steps.build_test.outcome == 'success'
         continue-on-error: true
@@ -99,65 +99,43 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          set -euo pipefail
           PKG="${{ matrix.pkg }}"
           SLUG="${{ matrix.slug }}"
           POLICY="${{ matrix.policy }}"
           OLD_C="${{ matrix.old_compat }}"
           NEW_C="${{ matrix.new_compat }}"
           MAX_T="${{ matrix.max_target }}"
-          BASE=$(python3 .github/autobump/main.py config-info | jq -r '.overlay.base_branch')
-          BRANCH="python-compat/${SLUG}"
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git checkout -B "$BRANCH"
-          git add -A "$PKG"
-          if git diff --cached --quiet; then
-            exit 0
-          fi
-          git commit -m "${PKG}: sync PYTHON_COMPAT (${MAX_T})"
-          git push --force origin "$BRANCH"
-
-          PR_TITLE="${PKG}: sync PYTHON_COMPAT (${MAX_T})"
-          PR_BODY="Automated \`PYTHON_COMPAT\` sync for \`${PKG}\`:
+          cat > "${{ runner.temp }}/py-pr-body.md" <<EOF
+          Automated \`PYTHON_COMPAT\` sync for \`${PKG}\`:
 
           - \`${OLD_C}\` → \`${NEW_C}\`
           - \`pkgcheck scan --exit error ${PKG}\` passed
           - Gentoo \`stage3\` build & smoke test with \`${MAX_T}\` passed
-          - Workflow run: ${RUN_URL}"
+          - Workflow run: ${RUN_URL}
+          EOF
 
-          PR_NUM=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
-          if [ -n "$PR_NUM" ]; then
-            gh pr edit "$PR_NUM" --title "$PR_TITLE" --body "$PR_BODY"
-            PR_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${PR_NUM}"
-          else
-            PR_URL=$(gh pr create --base "$BASE" --head "$BRANCH" --title "$PR_TITLE" --body "$PR_BODY")
-            PR_NUM=$(echo "$PR_URL" | grep -oE '[0-9]+$')
-          fi
-
+          MERGE_ARGS=()
           if [ "$POLICY" = "auto-merge" ]; then
-            MERGED=false
-            for attempt in 1 2 3 4 5; do
-              if gh pr merge "$PR_NUM" --squash --delete-branch; then
-                MERGED=true
-                break
-              fi
-              sleep $(( attempt * 3 ))
-              git fetch origin "$BASE"
-              git rebase "origin/$BASE"
-              git push --force origin "$BRANCH"
-            done
-            if [ "$MERGED" != "true" ]; then
-              exit 1
-            fi
-            python3 .github/autobump/main.py close-issue \
-              --pkg "$PKG" \
-              --comment "PYTHON_COMPAT synced and auto-merged via PR #${PR_NUM}."
+            MERGE_ARGS=(
+              --auto-merge
+              --close-comment "PYTHON_COMPAT synced and auto-merged via PR #{pr_num}."
+              --merge-notify-title "PYTHON_COMPAT synced (${MAX_T}) & merged"
+            )
           fi
 
-      - name: Notify & optionally trigger AI repair on failure
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py publish-pr \
+            --pkg "$PKG" \
+            --branch "python-compat/${SLUG}" \
+            --commit-message "${PKG}: sync PYTHON_COMPAT (${MAX_T})" \
+            --pr-title "${PKG}: sync PYTHON_COMPAT (${MAX_T})" \
+            --pr-body-file "${{ runner.temp }}/py-pr-body.md" \
+            --run-url "$RUN_URL" \
+            "${MERGE_ARGS[@]}"
+
+      - name: Collect FailureContext & notify on failure
         id: on_fail
         if: steps.sync.outputs.status == 'updated' && (steps.pkgcheck.outcome != 'success' || steps.build_test.outcome != 'success' || steps.pr.outcome != 'success')
         env:
@@ -199,74 +177,37 @@ jobs:
             --pkg "$PKG" \
             --title "PYTHON_COMPAT sync ${MAX_T} (${STAGE} failed)" \
             --detail "$SUMMARY" \
+            --local-ver "${{ matrix.old_compat }}" \
+            --target-ver "${{ matrix.new_compat }}" \
+            --stage "$STAGE" \
             --log-file "${{ runner.temp }}/py-build-logs/build.log" \
             --log-file "${{ runner.temp }}/py-build-logs/console.log" \
             --run-url "$RUN_URL"
 
       - name: Attempt pluggable AI repair (Draft PR only)
-        id: ai_run
         if: steps.on_fail.outcome == 'success'
-        continue-on-error: true
-        env:
-          AI_REPAIR_CMD: ${{ secrets.AI_REPAIR_CMD }}
-          AI_REPAIR_API_KEY: ${{ secrets.AI_REPAIR_API_KEY }}
-        run: |
-          if [ -z "${AI_REPAIR_CMD:-}" ]; then
-            echo "status=disabled" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py ai-repair \
-            --context "${{ runner.temp }}/failure-context.json" \
-            --result-file "${{ runner.temp }}/ai-result.json" || true
-          echo "status=$(jq -r '.status // "failed"' "${{ runner.temp }}/ai-result.json")" >> "$GITHUB_OUTPUT"
-
-      - name: Verify AI patch & open Draft PR
-        if: steps.ai_run.outputs.status == 'patched'
-        uses: pkgcore/pkgcheck-action@v1
-        with:
-          args: --exit error ${{ matrix.pkg }}
-
-      - name: Verify AI patch in Gentoo stage3
-        if: steps.ai_run.outputs.status == 'patched'
-        uses: ./.github/actions/gentoo-build-test
+        uses: ./.github/actions/ai-repair-flow
         with:
           package: ${{ matrix.pkg }}
+          context-file: ${{ runner.temp }}/failure-context.json
+          branch: ai-fix/${{ matrix.slug }}-pycompat
+          commit-message: "${{ matrix.pkg }}: AI-assisted PYTHON_COMPAT fix (${{ matrix.max_target }})"
+          pr-title: "[AI Draft] ${{ matrix.pkg }}: fix PYTHON_COMPAT (${{ matrix.max_target }})"
+          pr-body: |
+            AI-assisted `PYTHON_COMPAT` repair for `${{ matrix.pkg }}` (`${{ matrix.max_target }}`).
+
+            - Guardrails verified (only package files modified)
+            - `pkgcheck` & Gentoo `stage3` build/smoke test passed
+            - **Manual review required** (AI PRs are never auto-merged)
+            - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          notify-title: "AI Draft PR ready for PYTHON_COMPAT ${{ matrix.max_target }}"
           python-target: ${{ matrix.max_target }}
           log-dir: ${{ runner.temp }}/ai-py-build-logs
-
-      - name: Push AI Draft PR & notify
-        if: steps.ai_run.outputs.status == 'patched'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          PKG="${{ matrix.pkg }}"
-          SLUG="${{ matrix.slug }}"
-          MAX_T="${{ matrix.max_target }}"
-          BASE=$(python3 .github/autobump/main.py config-info | jq -r '.overlay.base_branch')
-          BRANCH="ai-fix/${SLUG}-pycompat"
-          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
-          git add -A "$PKG"
-          git commit -m "${PKG}: AI-assisted PYTHON_COMPAT fix (${MAX_T})"
-          git push --force origin "$BRANCH"
-
-          PR_URL=$(gh pr create --draft --base "$BASE" --head "$BRANCH" \
-            --title "[AI Draft] ${PKG}: fix PYTHON_COMPAT (${MAX_T})" \
-            --body "AI-assisted \`PYTHON_COMPAT\` repair for \`${PKG}\` (\`${MAX_T}\`).
-          - Manual review required
-          - Workflow run: ${RUN_URL}")
-
-          python3 .github/autobump/main.py notify \
-            --event ai_draft_pr \
-            --pkg "$PKG" \
-            --title "AI Draft PR ready for PYTHON_COMPAT ${MAX_T}" \
-            --pr-url "$PR_URL" \
-            --run-url "$RUN_URL"
+          ai-repair-cmd: ${{ secrets.AI_REPAIR_CMD }}
+          ai-repair-api-key: ${{ secrets.AI_REPAIR_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
 
       - name: Mark failed job
         if: steps.on_fail.outcome == 'success'

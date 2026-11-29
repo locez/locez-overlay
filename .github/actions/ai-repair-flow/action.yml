@@ -1,0 +1,166 @@
+name: "Guarded AI Repair & Draft PR Flow"
+description: "Run pluggable AI repair with file-scope guardrails, verify via pkgcheck + Gentoo stage3, and open a Draft PR (never auto-merges)"
+
+inputs:
+  package:
+    description: "Package atom (category/name)"
+    required: true
+  context-file:
+    description: "Path to FailureContext JSON"
+    required: true
+  branch:
+    description: "Target git branch for the AI Draft PR"
+    required: true
+  commit-message:
+    description: "Commit message for the AI repair commit"
+    required: true
+  pr-title:
+    description: "Draft PR title"
+    required: true
+  pr-body:
+    description: "Draft PR body markdown"
+    required: true
+  notify-title:
+    description: "Notification title for ai_draft_pr event"
+    required: true
+  python-target:
+    description: "Optional PYTHON_TARGETS impl to validate"
+    required: false
+    default: ""
+  distdir:
+    description: "Optional pre-fetched distfiles directory"
+    required: false
+    default: ""
+  log-dir:
+    description: "Directory for AI verification stage3 build logs"
+    required: false
+    default: "/tmp/ai-build-logs"
+  issue-number:
+    description: "Optional GitHub Issue number to comment with Draft PR URL"
+    required: false
+    default: ""
+  strict:
+    description: "Fail the action if AI repair or verification fails (true for manual /ai-fix, false for best-effort autobump)"
+    required: false
+    default: "false"
+  ai-repair-cmd:
+    description: "Pluggable AI repair command template"
+    required: false
+    default: ""
+  ai-repair-api-key:
+    description: "API key passed to AI repair command"
+    required: false
+    default: ""
+  github-token:
+    description: "GitHub token for pushing branch, creating Draft PR, and commenting"
+    required: true
+  telegram-bot-token:
+    description: "Optional Telegram bot token"
+    required: false
+    default: ""
+  telegram-chat-id:
+    description: "Optional Telegram chat ID"
+    required: false
+    default: ""
+
+outputs:
+  status:
+    description: "AI repair runner outcome (disabled|patched|no_changes|failed)"
+    value: ${{ steps.ai_run.outputs.status }}
+  pr-url:
+    description: "Opened Draft PR URL (empty if verification did not pass)"
+    value: ${{ steps.draft_pr.outputs.pr_url }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run pluggable AI repair runner
+      id: ai_run
+      shell: bash
+      continue-on-error: true
+      env:
+        AI_REPAIR_CMD: ${{ inputs.ai-repair-cmd }}
+        AI_REPAIR_API_KEY: ${{ inputs.ai-repair-api-key }}
+      run: |
+        if [ -z "${AI_REPAIR_CMD:-}" ]; then
+          echo "status=disabled" >> "$GITHUB_OUTPUT"
+          echo "AI_REPAIR_CMD not configured; skipping AI repair."
+          exit 0
+        fi
+        set +e
+        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py ai-repair \
+          --context "${{ inputs.context-file }}" \
+          --result-file "${{ runner.temp }}/ai-result.json"
+        RC=$?
+        set -e
+        STATUS=$(jq -r '.status // "failed"' "${{ runner.temp }}/ai-result.json" 2>/dev/null || echo "failed")
+        echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+        if [ "${{ inputs.strict }}" = "true" ] && [ "$RC" -ne 0 ]; then
+          exit "$RC"
+        fi
+
+    - name: Verify AI patch with pkgcheck
+      id: ai_pkgcheck
+      if: steps.ai_run.outputs.status == 'patched'
+      continue-on-error: true
+      uses: pkgcore/pkgcheck-action@v1
+      with:
+        args: --exit error ${{ inputs.package }}
+
+    - name: Verify AI patch in Gentoo stage3
+      id: ai_build
+      if: steps.ai_run.outputs.status == 'patched' && steps.ai_pkgcheck.outcome == 'success'
+      continue-on-error: true
+      uses: ./.github/actions/gentoo-build-test
+      with:
+        package: ${{ inputs.package }}
+        python-target: ${{ inputs.python-target }}
+        log-dir: ${{ inputs.log-dir }}
+        distdir: ${{ inputs.distdir }}
+
+    - name: Open verified AI Draft PR & notify
+      id: draft_pr
+      if: steps.ai_run.outputs.status == 'patched' && steps.ai_pkgcheck.outcome == 'success' && steps.ai_build.outcome == 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        TELEGRAM_BOT_TOKEN: ${{ inputs.telegram-bot-token }}
+        TELEGRAM_CHAT_ID: ${{ inputs.telegram-chat-id }}
+        PR_BODY: ${{ inputs.pr-body }}
+      run: |
+        set -euo pipefail
+        RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        printf '%s\n' "$PR_BODY" > "${{ runner.temp }}/ai-pr-body.md"
+
+        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py publish-pr \
+          --pkg "${{ inputs.package }}" \
+          --branch "${{ inputs.branch }}" \
+          --commit-message "${{ inputs.commit-message }}" \
+          --pr-title "${{ inputs.pr-title }}" \
+          --pr-body-file "${{ runner.temp }}/ai-pr-body.md" \
+          --include-extra-paths \
+          --draft \
+          --run-url "$RUN_URL" \
+          --result-file "${{ runner.temp }}/ai-pr-result.json"
+
+        PR_URL=$(jq -r '.pr_url // empty' "${{ runner.temp }}/ai-pr-result.json")
+        echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+        if [ -z "$PR_URL" ]; then
+          exit 0
+        fi
+
+        if [ -n "${{ inputs.issue-number }}" ]; then
+          gh issue comment "${{ inputs.issue-number }}" --body "🤖 AI repair passed verification and opened Draft PR: ${PR_URL}"
+        fi
+
+        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py notify \
+          --event ai_draft_pr \
+          --pkg "${{ inputs.package }}" \
+          --title "${{ inputs.notify-title }}" \
+          --pr-url "$PR_URL" \
+          --run-url "$RUN_URL"
+
+    - name: Enforce strict mode on verification failure
+      if: inputs.strict == 'true' && (steps.ai_run.outcome != 'success' || (steps.ai_run.outputs.status == 'patched' && (steps.ai_pkgcheck.outcome != 'success' || steps.ai_build.outcome != 'success')))
+      shell: bash
+      run: exit 1
