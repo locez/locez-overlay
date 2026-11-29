@@ -9,6 +9,7 @@ from collections.abc import Callable
 from ..common import (
     BumpError,
     BumpSkip,
+    bump_ebuild_copyright_year,
     dist_manifest_line,
     download_file,
     list_release_ebuilds,
@@ -95,11 +96,13 @@ def bump_vendor_package(ctx: BumpContext, *, kind: DepsKind) -> None:
         options=deps_options_from_spec(spec),
     )
 
-    eb_text = rewrite_ebuild_deps_metadata(
-        old_eb.read_text(encoding="utf-8"),
-        kind=kind,
-        distfiles_repo=distfiles_repo,
-        min_toolchain_ver=res.min_toolchain_ver,
+    eb_text = bump_ebuild_copyright_year(
+        rewrite_ebuild_deps_metadata(
+            old_eb.read_text(encoding="utf-8"),
+            kind=kind,
+            distfiles_repo=distfiles_repo,
+            min_toolchain_ver=res.min_toolchain_ver,
+        )
     )
     new_eb = pdir / f"{spec.pn}-{new_ver}.ebuild"
     new_eb.write_text(eb_text, encoding="utf-8")

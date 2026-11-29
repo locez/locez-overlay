@@ -12,6 +12,7 @@ from typing import Any, Protocol
 from ..common import (
     BumpError,
     BumpSkip,
+    bump_ebuild_copyright_year,
     dist_manifest_line,
     list_release_ebuilds,
     parse_manifest,
@@ -86,7 +87,7 @@ def commit_ebuild_bump(
     """Write new ebuild, apply declarative retention policy, and regenerate thin Manifest."""
     pdir = ctx.pkg_dir
     new_eb = pdir / f"{ctx.spec.pn}-{new_ver}.ebuild"
-    new_eb.write_text(new_eb_text, encoding="utf-8")
+    new_eb.write_text(bump_ebuild_copyright_year(new_eb_text), encoding="utf-8")
 
     manifest_path = pdir / "Manifest"
     entries: dict[str, str] = {}

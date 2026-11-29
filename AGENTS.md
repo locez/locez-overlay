@@ -186,8 +186,14 @@ Field quick reference (only these top-level keys are allowed under `[packages."<
 
 Follow Gentoo's Devmanual and `pkgcheck` standards:
 
-1. **Modern `EAPI=8` & Eclasses**:
-   - Always use `EAPI=8`.
+1. **Modern `EAPI=8`, GLEP 76 Header & Eclasses**:
+   - Always use unquoted `EAPI=8` and the standard GLEP 76 copyright header:
+     ```bash
+     # Copyright <YYYY> Gentoo Authors
+     # Distributed under the terms of the GNU General Public License v2
+     ```
+     - **New packages**: use the current single year (e.g. `# Copyright 2026 Gentoo Authors`); do **NOT** copy legacy `1999-` templates onto newly authored packages.
+     - **Updating existing ebuilds**: preserve the original start year and advance the end year to the current year (`2025` -> `2025-2026`, `2023-2025` -> `2023-2026`; the autobump engine handles this automatically via `bump_ebuild_copyright_year()`). Do not touch untouched historical ebuilds.
    - **Python**: `DISTUTILS_USE_PEP517=...` + `distutils-r1` (+ `pypi` when hosted on PyPI). Always pass `[${PYTHON_USEDEP}]` on multi-impl Python dependencies. Enable tests via `distutils_enable_tests pytest` (+ `EPYTEST_PLUGINS=( ... )` as needed) — **ALWAYS place `distutils_enable_tests` AFTER `BDEPEND="..."` (or use `BDEPEND+="..."`)**, otherwise `BDEPEND="..."` overwrites and drops `dev-python/pytest`! For Qt GUI tests in headless CI, export `local -x QT_QPA_PLATFORM=offscreen` in `python_test()`.
    - **Go**: `inherit go-module` + `${P}-deps.tar.xz` hosted in `locez/locez-overlay-distfiles` (never use deprecated `EGO_SUM`, never run `go mod download` in `src_*`). Pin `BDEPEND=">=dev-lang/go-X.Y:="`, and build/test with `ego build -buildvcs=false -trimpath` / `ego test`.
    - **Rust**: `inherit cargo`. Define `RUST_MIN_VER` (and `CRATES` / `GIT_CRATES` when using inline crates mode) **BEFORE** `inherit cargo` (otherwise `CARGO_CRATE_URIS` is empty). Prefer `${P}-deps.tar.xz` (`rust-vendor`, `cargo_home/gentoo` layout) for clean 2-line `Manifest`s, or `pycargoebuild -i` (`rust-crates`) for small crate lists. Always use `cargo_src_configure` / `cargo_src_compile` / `cargo_src_test` / `cargo_src_install` (or `dobin "$(cargo_target_dir)/<bin>"`) — never invoke raw `cargo build --release` or fetch crates in `src_*`. Use `cargo_live_src_unpack` for `9999` live ebuilds.

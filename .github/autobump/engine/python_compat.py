@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .common import BumpError, http_get_text
+from .common import BumpError, bump_ebuild_copyright_year, http_get_text
 from .schema import AutomationConfig
 
 PYTHON_TARGETS_DESC_URL = (
@@ -184,7 +184,7 @@ def apply_python_compat_sync(
         new_line_last = format_python_compat(new_minors, new_others)
         new_text = re.sub(r"^PYTHON_COMPAT=\(\s*[^)]+?\s*\)", new_line_last, text, count=1, flags=re.M)
         if new_text != text:
-            eb.write_text(new_text, encoding="utf-8")
+            eb.write_text(bump_ebuild_copyright_year(new_text), encoding="utf-8")
             modified.append(eb.name)
 
     if not modified:

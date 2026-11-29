@@ -8,6 +8,7 @@ import shutil
 from ..common import (
     BumpError,
     BumpSkip,
+    bump_ebuild_copyright_year,
     dist_manifest_line,
     download_file,
     list_release_ebuilds,
@@ -59,7 +60,7 @@ def bump_rust_crates(ctx: BumpContext) -> None:
     manifest_root = (src_root / cargo_manifest_dir) if cargo_manifest_dir else src_root
 
     new_eb = pdir / f"{spec.pn}-{new_ver}.ebuild"
-    shutil.copy2(old_eb, new_eb)
+    new_eb.write_text(bump_ebuild_copyright_year(old_eb.read_text(encoding="utf-8")), encoding="utf-8")
     run(["pycargoebuild", "-i", str(new_eb), str(manifest_root)])
 
     apply_retention(ctx.repo_root, spec.pkg, spec.retention, {}, lambda _v: [])

@@ -18,7 +18,7 @@ if str(AUTOBUMP_DIR) not in sys.path:
 
 from engine.builder import render_container_test_script, render_health_check_script, resolve_target_atom
 from engine.cli import detect_shared_smoke_dependents, detect_toml_changed_packages, resolve_package_arches
-from engine.common import get_local_version, version_key
+from engine.common import bump_ebuild_copyright_year, get_local_version, version_key
 from engine.context import _select_latest_ebuild
 from engine.deps import (
     DEPS_PLACEHOLDER,
@@ -225,6 +225,25 @@ class TestRetentionAndKernelHelpers(unittest.TestCase):
         self.assertLess(version_key("11.0_p9"), version_key("11.0_p17"))
         self.assertLess(version_key("4.0.9.1"), version_key("4.0.17"))
         self.assertLess(version_key("0_pre9756"), version_key("0_pre12816"))
+
+    def test_bump_ebuild_copyright_year(self) -> None:
+        hdr = "# Distributed under the terms of the GNU General Public License v2\n\nEAPI=8\n"
+        self.assertEqual(
+            bump_ebuild_copyright_year(f"# Copyright 2026 Gentoo Authors\n{hdr}", year=2026),
+            f"# Copyright 2026 Gentoo Authors\n{hdr}",
+        )
+        self.assertEqual(
+            bump_ebuild_copyright_year(f"# Copyright 2025 Gentoo Authors\n{hdr}", year=2026),
+            f"# Copyright 2025-2026 Gentoo Authors\n{hdr}",
+        )
+        self.assertEqual(
+            bump_ebuild_copyright_year(f"# Copyright 2023-2025 Gentoo Authors\n{hdr}", year=2026),
+            f"# Copyright 2023-2026 Gentoo Authors\n{hdr}",
+        )
+        self.assertEqual(
+            bump_ebuild_copyright_year(f"# Copyright 1999-2025 Gentoo Authors\n{hdr}", year=2026),
+            f"# Copyright 1999-2026 Gentoo Authors\n{hdr}",
+        )
 
     def test_github_release_multi_dist_and_preserve_dists(self) -> None:
         from unittest.mock import patch

@@ -11,6 +11,7 @@ from pathlib import Path
 from ..common import (
     BumpError,
     BumpSkip,
+    bump_ebuild_copyright_year,
     dist_manifest_line,
     download_file,
     download_first_ok,
@@ -241,7 +242,9 @@ def bump_xanmod(ctx: BumpContext) -> None:
         run(["patch", "-p1", "-s", "--no-backup-if-mismatch", "-i", str(p)], cwd=kdir)
     shutil.rmtree(test_dir)
 
-    new_eb_text = re.sub(r'^K_GENPATCHES_VER="[^"]+"', f'K_GENPATCHES_VER="{gp_ver}"', eb_text, count=1, flags=re.M)
+    new_eb_text = bump_ebuild_copyright_year(
+        re.sub(r'^K_GENPATCHES_VER="[^"]+"', f'K_GENPATCHES_VER="{gp_ver}"', eb_text, count=1, flags=re.M)
+    )
     (ctx.pkg_dir / f"{ctx.spec.pn}-{new_ver}.ebuild").write_text(new_eb_text, encoding="utf-8")
 
     _finalize_kernel_manifest(
@@ -336,6 +339,7 @@ def bump_cachyos(ctx: BumpContext) -> None:
 
     new_text = re.sub(r'^K_GENPATCHES_VER="[^"]+"', f'K_GENPATCHES_VER="{gp_ver}"', old_text, count=1, flags=re.M)
     new_text = re.sub(r'^CACHYOS_RELEASE="[^"]+"', f'CACHYOS_RELEASE="{new_rel}"', new_text, count=1, flags=re.M)
+    new_text = bump_ebuild_copyright_year(new_text)
     (ctx.pkg_dir / f"{ctx.spec.pn}-{new_pv}.ebuild").write_text(new_text, encoding="utf-8")
 
     new_dists = {src_dist: src_dl, gp_base: gp_base_dl, gp_extras: gp_extras_dl, **patch_dls}

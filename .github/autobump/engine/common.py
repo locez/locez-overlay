@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import urllib.request
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -200,6 +201,32 @@ def list_release_ebuilds(repo_root: Path, pkg: str) -> list[tuple[str, Path]]:
         result.append((ver, eb))
     result.sort(key=lambda item: version_key(item[0]))
     return result
+
+
+def bump_ebuild_copyright_year(eb_text: str, *, year: int | None = None) -> str:
+    """Advance the end year in a GLEP 76 Gentoo ebuild copyright header to `year` (default: current UTC year).
+
+    Examples (with year=2026):
+      '# Copyright 2026 Gentoo Authors'      -> unchanged
+      '# Copyright 2025 Gentoo Authors'      -> '# Copyright 2025-2026 Gentoo Authors'
+      '# Copyright 2023-2025 Gentoo Authors' -> '# Copyright 2023-2026 Gentoo Authors'
+    """
+    target_year = int(year if year is not None else datetime.now(timezone.utc).year)
+
+    def _repl(m: re.Match[str]) -> str:
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else start
+        if target_year <= end:
+            return m.group(0)
+        return f"# Copyright {start}-{target_year} {m.group(3)}"
+
+    return re.sub(
+        r"^# Copyright ([0-9]{4})(?:-([0-9]{4}))? (Gentoo Authors)\b",
+        _repl,
+        eb_text,
+        count=1,
+        flags=re.M,
+    )
 
 
 def default_local_version(repo_root: Path, pkg: str) -> str | None:
