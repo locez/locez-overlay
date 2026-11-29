@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .common import BumpError, detect_ebuild_arches, get_local_version, run, version_key
+from .common import BumpError, get_local_version, run, version_key
 from .notify import fetch_open_failure_issues, parse_issue_meta
 from .plugins import run_custom_detect, run_guard_alerts
 from .schema import AutomationConfig, generate_nvchecker_toml
@@ -104,7 +104,6 @@ def detect_updates(
                 if not upstream_ver or not local_ver:
                     continue
                 if version_key(upstream_ver) > version_key(local_ver):
-                    arches = detect_ebuild_arches(cfg.repo_root, pkg, configured_arches=spec.build.arches)
                     updates.append(
                         {
                             "pkg": pkg,
@@ -113,7 +112,6 @@ def detect_updates(
                             "local_ver": local_ver,
                             "upstream_ver": upstream_ver,
                             "policy": spec.policy,
-                            "arm64": "arm64" in arches,
                         }
                     )
 
@@ -128,7 +126,6 @@ def detect_updates(
                 found = run_custom_detect(cfg, spec)
                 if found:
                     local_ver, probe_tag = found
-                    arches = detect_ebuild_arches(cfg.repo_root, pkg, configured_arches=spec.build.arches)
                     updates.append(
                         {
                             "pkg": pkg,
@@ -137,7 +134,6 @@ def detect_updates(
                             "local_ver": local_ver,
                             "upstream_ver": probe_tag,
                             "policy": spec.policy,
-                            "arm64": "arm64" in arches,
                         }
                     )
             except Exception as exc:

@@ -379,6 +379,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         self.assertNotIn("kernel-cachyos", common_src)
         self.assertNotIn("plugins.kernel", detect_src)
         self.assertNotIn("plugins.tencent", detect_src)
+        self.assertNotIn("detect_ebuild_arches", detect_src)
         self.assertIsNotNone(PLUGINS["kernel-cachyos"].local_version)
         self.assertEqual(PLUGINS["wechat"].detect_type, "wechat-head")
         self.assertEqual(PLUGINS["kernel-xanmod"].guard_type, "keep-last-zfs-compatible")

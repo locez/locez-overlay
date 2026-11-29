@@ -1,0 +1,340 @@
+name: Auto-Bump Single Package Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      pkg:
+        type: string
+        required: true
+      slug:
+        type: string
+        required: true
+      strategy:
+        type: string
+        required: true
+      local_ver:
+        type: string
+        required: true
+      upstream_ver:
+        type: string
+        required: true
+      policy:
+        type: string
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  bump-and-verify-x64:
+    name: x64 (${{ inputs.pkg }})
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 90
+    outputs:
+      ready_for_arm64: ${{ steps.pr.outputs.ready_for_arm64 }}
+      pr_num: ${{ steps.pr.outputs.pr_num }}
+      pr_url: ${{ steps.pr.outputs.pr_url }}
+      branch: ${{ steps.pr.outputs.branch }}
+      target_ver: ${{ steps.bump.outputs.target_ver }}
+      policy: ${{ steps.bump.outputs.policy }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Set up Go (for go-vendor strategy)
+        if: inputs.strategy == 'go-vendor'
+        uses: actions/setup-go@v7
+        with:
+          go-version: "stable"
+
+      - name: Set up Rust / pycargoebuild (for rust strategies)
+        if: inputs.strategy == 'rust-vendor' || inputs.strategy == 'rust-crates'
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          if [ "${{ inputs.strategy }}" = "rust-crates" ]; then
+            pip install --quiet pycargoebuild
+          fi
+
+      - name: Bump ebuild & Manifest
+        id: bump
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISTFILES_TOKEN: ${{ secrets.DISTFILES_TOKEN }}
+        run: |
+          mkdir -p "${{ runner.temp }}/bump-distfiles"
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py bump \
+            --pkg "${{ inputs.pkg }}" \
+            --target "${{ inputs.upstream_ver }}" \
+            --upload-vendor \
+            --distdir "${{ runner.temp }}/bump-distfiles" \
+            --result-file "${{ runner.temp }}/bump-result.json" || true
+
+          STATUS=$(jq -r '.status // "failed"' "${{ runner.temp }}/bump-result.json")
+          TARGET=$(jq -r '.target_ver // "${{ inputs.upstream_ver }}"' "${{ runner.temp }}/bump-result.json")
+          POLICY=$(jq -r '.policy // "pr-only"' "${{ runner.temp }}/bump-result.json")
+          NEEDS_ARM64="false"
+          if [ "$STATUS" = "bumped" ]; then
+            NEEDS_ARM64=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py package-arches --pkg "${{ inputs.pkg }}" | jq -r '.arches | index("arm64") != null')
+          fi
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+          echo "target_ver=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "policy=$POLICY" >> "$GITHUB_OUTPUT"
+          echo "needs_arm64=$NEEDS_ARM64" >> "$GITHUB_OUTPUT"
+
+      - name: Run pkgcheck gate
+        id: pkgcheck
+        if: steps.bump.outputs.status == 'bumped'
+        continue-on-error: true
+        uses: pkgcore/pkgcheck-action@v1
+        with:
+          args: --exit error ${{ inputs.pkg }}
+
+      - name: Run Gentoo stage3 build & integration smoke test (X64)
+        id: build_test
+        if: steps.bump.outputs.status == 'bumped' && steps.pkgcheck.outcome == 'success'
+        continue-on-error: true
+        uses: ./.github/actions/gentoo-build-test
+        with:
+          package: ${{ inputs.pkg }}
+          log-dir: ${{ runner.temp }}/build-logs
+          distdir: ${{ runner.temp }}/bump-distfiles
+
+      - name: Publish PR and apply merge policy
+        id: pr
+        if: steps.bump.outputs.status == 'bumped' && steps.pkgcheck.outcome == 'success' && steps.build_test.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          PKG="${{ inputs.pkg }}"
+          SLUG="${{ inputs.slug }}"
+          LOCAL_VER="${{ inputs.local_ver }}"
+          NEW_VER="${{ steps.bump.outputs.target_ver }}"
+          POLICY="${{ steps.bump.outputs.policy }}"
+          NEEDS_ARM64="${{ steps.bump.outputs.needs_arm64 }}"
+          BRANCH="autobump/${SLUG}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          cat > "${{ runner.temp }}/pr-body.md" <<EOF
+          Automated bump for \`${PKG}\` (\`${LOCAL_VER}\` -> \`${NEW_VER}\`).
+
+          - Thin Manifest updated (BLAKE2B + SHA512)
+          - \`pkgcheck scan --exit error ${PKG}\` passed
+          - Gentoo \`stage3\` build & integration smoke test passed
+          - Workflow run: ${RUN_URL}
+          EOF
+
+          MERGE_ARGS=()
+          if [ "$NEEDS_ARM64" != "true" ] && [ "$POLICY" = "auto-merge" ]; then
+            MERGE_ARGS=(
+              --auto-merge
+              --close-comment "Resolved and auto-merged via PR #{pr_num} (\`${NEW_VER}\`)."
+              --merge-notify-title "${LOCAL_VER} -> ${NEW_VER} merged"
+            )
+          fi
+
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py publish-pr \
+            --pkg "$PKG" \
+            --branch "$BRANCH" \
+            --commit-message "${PKG}: bump ${LOCAL_VER} -> ${NEW_VER}" \
+            --pr-title "${PKG}: bump ${LOCAL_VER} -> ${NEW_VER}" \
+            --pr-body-file "${{ runner.temp }}/pr-body.md" \
+            --run-url "$RUN_URL" \
+            --result-file "${{ runner.temp }}/pr-result.json" \
+            "${MERGE_ARGS[@]}"
+
+          PR_STATUS=$(jq -r '.status // "no_changes"' "${{ runner.temp }}/pr-result.json")
+          PR_NUM=$(jq -r '.pr_num // empty' "${{ runner.temp }}/pr-result.json")
+          PR_URL=$(jq -r '.pr_url // empty' "${{ runner.temp }}/pr-result.json")
+          echo "pr_num=$PR_NUM" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          if [ "$NEEDS_ARM64" = "true" ] && [ "$PR_STATUS" = "opened" ] && [ -n "$PR_NUM" ]; then
+            echo "ready_for_arm64=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready_for_arm64=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Collect FailureContext & notify (GitHub + Telegram)
+        id: on_fail
+        if: steps.bump.outputs.status == 'failed' || (steps.bump.outputs.status == 'bumped' && (steps.pkgcheck.outcome != 'success' || steps.build_test.outcome != 'success' || steps.pr.outcome != 'success'))
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          PKG="${{ inputs.pkg }}"
+          LOCAL_VER="${{ inputs.local_ver }}"
+          NEW_VER="${{ steps.bump.outputs.target_ver }}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          if [ "${{ steps.bump.outputs.status }}" = "failed" ]; then
+            STAGE="bump"
+            SUMMARY=$(jq -r '.message // "Unknown bump error"' "${{ runner.temp }}/bump-result.json")
+          elif [ "${{ steps.pkgcheck.outcome }}" != "success" ]; then
+            STAGE="pkgcheck"
+            SUMMARY="pkgcheck scan --exit error failed for ${PKG} ${NEW_VER}"
+          elif [ "${{ steps.build_test.outcome }}" != "success" ]; then
+            STAGE="build-test"
+            SUMMARY="Gentoo stage3 build or smoke_test failed for ${PKG} ${NEW_VER}"
+          else
+            STAGE="pr-merge"
+            SUMMARY="Failed to create or auto-merge PR for ${PKG} ${NEW_VER}"
+          fi
+
+          LOG_ARGS=()
+          [ -f "${{ runner.temp }}/build-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/build-logs/console.log")
+          [ -f "${{ runner.temp }}/build-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/build-logs/build.log")
+
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
+            --pkg "$PKG" \
+            --stage "$STAGE" \
+            --local-ver "$LOCAL_VER" \
+            --target-ver "$NEW_VER" \
+            --summary "$SUMMARY" \
+            --run-url "$RUN_URL" \
+            "${LOG_ARGS[@]}" \
+            --out "${{ runner.temp }}/failure-context.json"
+
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py notify \
+            --event failed \
+            --pkg "$PKG" \
+            --title "${LOCAL_VER} -> ${NEW_VER} (${STAGE} failed)" \
+            --detail "$SUMMARY" \
+            --local-ver "$LOCAL_VER" \
+            --target-ver "$NEW_VER" \
+            --stage "$STAGE" \
+            --log-file "${{ runner.temp }}/build-logs/build.log" \
+            --log-file "${{ runner.temp }}/build-logs/console.log" \
+            --run-url "$RUN_URL"
+
+      - name: Upload FailureContext artifact
+        if: steps.on_fail.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: failure-context-${{ inputs.slug }}
+          path: |
+            ${{ runner.temp }}/failure-context.json
+            ${{ runner.temp }}/build-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Attempt pluggable AI repair (Draft PR only, never auto-merge)
+        if: steps.on_fail.outcome == 'success'
+        uses: ./.github/actions/ai-repair-flow
+        with:
+          package: ${{ inputs.pkg }}
+          context-file: ${{ runner.temp }}/failure-context.json
+          branch: ai-fix/${{ inputs.slug }}
+          commit-message: "${{ inputs.pkg }}: AI-assisted repair for ${{ steps.bump.outputs.target_ver }}"
+          pr-title: "[AI Draft] ${{ inputs.pkg }}: repair ${{ steps.bump.outputs.target_ver }}"
+          pr-body: |
+            AI-assisted repair candidate for `${{ inputs.pkg }}` (`${{ steps.bump.outputs.target_ver }}`).
+
+            - Guardrails verified (only package files modified)
+            - `pkgcheck` & Gentoo `stage3` build/smoke test passed
+            - **Manual review required** (AI PRs are never auto-merged)
+            - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          notify-title: "AI Draft PR ready for ${{ steps.bump.outputs.target_ver }}"
+          distdir: ${{ runner.temp }}/bump-distfiles
+          log-dir: ${{ runner.temp }}/ai-build-logs
+          ai-repair-cmd: ${{ secrets.AI_REPAIR_CMD }}
+          ai-repair-api-key: ${{ secrets.AI_REPAIR_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+      - name: Mark failed job
+        if: steps.on_fail.outcome == 'success'
+        run: exit 1
+
+  verify-arm64-and-merge:
+    name: arm64 (${{ inputs.pkg }})
+    needs: bump-and-verify-x64
+    if: needs.bump-and-verify-x64.outputs.ready_for_arm64 == 'true'
+    runs-on: [self-hosted, Linux, ARM64]
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout bumped PR branch on ARM64 runner
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump-and-verify-x64.outputs.branch }}
+          fetch-depth: 0
+
+      - name: Verify bumped package on Gentoo stage3 (ARM64)
+        id: arm64_build
+        continue-on-error: true
+        uses: ./.github/actions/gentoo-build-test
+        with:
+          package: ${{ inputs.pkg }}
+          log-dir: ${{ runner.temp }}/arm64-build-logs
+
+      - name: Auto-merge PR after both X64 and ARM64 pass
+        if: steps.arm64_build.outcome == 'success' && needs.bump-and-verify-x64.outputs.policy == 'auto-merge'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          PR_NUM="${{ needs.bump-and-verify-x64.outputs.pr_num }}"
+          NEW_VER="${{ needs.bump-and-verify-x64.outputs.target_ver }}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py merge-pr \
+            --pkg "${{ inputs.pkg }}" \
+            --pr-num "$PR_NUM" \
+            --branch "${{ needs.bump-and-verify-x64.outputs.branch }}" \
+            --pr-url "${{ needs.bump-and-verify-x64.outputs.pr_url }}" \
+            --close-comment "Resolved and auto-merged via PR #${PR_NUM} (\`${NEW_VER}\`, verified on X64 + ARM64)." \
+            --notify-title "${{ inputs.local_ver }} -> ${NEW_VER} merged (X64 + ARM64)" \
+            --run-url "$RUN_URL"
+
+      - name: Upload ARM64 build logs on failure
+        if: steps.arm64_build.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: arm64-build-logs-${{ inputs.slug }}
+          path: ${{ runner.temp }}/arm64-build-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Notify on ARM64 verification failure
+        if: steps.arm64_build.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          NEW_VER="${{ needs.bump-and-verify-x64.outputs.target_ver }}"
+          PR_URL="${{ needs.bump-and-verify-x64.outputs.pr_url }}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py notify \
+            --event failed \
+            --pkg "${{ inputs.pkg }}" \
+            --title "${{ inputs.local_ver }} -> ${NEW_VER} (arm64 build-test failed)" \
+            --detail "X64 passed (PR ${PR_URL} left open), but ARM64 Gentoo stage3 build/smoke test failed." \
+            --local-ver "${{ inputs.local_ver }}" \
+            --target-ver "$NEW_VER" \
+            --stage "arm64-build-test" \
+            --log-file "${{ runner.temp }}/arm64-build-logs/build.log" \
+            --log-file "${{ runner.temp }}/arm64-build-logs/console.log" \
+            --run-url "$RUN_URL"
+          exit 1
