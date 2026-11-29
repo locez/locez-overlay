@@ -324,6 +324,16 @@ def _revert_workspace(repo_root: Path) -> None:
     run(["git", "clean", "-fd"], cwd=repo_root, check=False)
 
 
+def _resolve_repair_temp_parent(trace_file: Path | None) -> str | None:
+    """Place container-mounted temp files under RUNNER_TEMP (Docker-out-of-Docker shared volume) when available."""
+    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+    if runner_temp and Path(runner_temp).is_dir():
+        return runner_temp
+    if trace_file is not None and trace_file.parent.is_dir():
+        return str(trace_file.parent)
+    return None
+
+
 def _write_trace(trace_file: Path | None, output: str | bytes | None) -> None:
     if trace_file is None or not output:
         return
@@ -481,7 +491,8 @@ def run_ai_repair(
         or cfg.ai_repair.command.strip()
     )
 
-    with tempfile.TemporaryDirectory(prefix="autobump-ai-repair-") as tmp:
+    temp_parent = _resolve_repair_temp_parent(trace_file)
+    with tempfile.TemporaryDirectory(prefix="autobump-ai-repair-", dir=temp_parent) as tmp:
         tmp_dir = Path(tmp)
         prompt_path = tmp_dir / "repair-prompt.md"
         prompt_path.write_text(render_repair_prompt(ctx, cfg, hot_scene=hot_scene), encoding="utf-8")

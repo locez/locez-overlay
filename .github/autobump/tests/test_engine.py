@@ -64,6 +64,7 @@ from engine.python_compat import (
 )
 from engine.repair import (
     MERRY_ENV_KEYS,
+    _resolve_repair_temp_parent,
     _strip_git_extraheader,
     build_isolated_host_env,
     build_merry_docker_cmd,
@@ -460,6 +461,16 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             self.assertIn("fully unattended, non-interactive CI job", prompt_text)
             self.assertIn("do NOT exit early before closing the full fix-and-verify loop", prompt_text)
             self.assertIn("/overlay/.github/smoke/dev-python/qasync.sh", prompt_text)
+
+            # Docker-out-of-Docker safety: repair temp mounts prefer RUNNER_TEMP over container-local /tmp
+            from unittest.mock import patch
+
+            runner_tmp = root / "runner-temp"
+            runner_tmp.mkdir()
+            with patch.dict(os.environ, {"RUNNER_TEMP": str(runner_tmp)}, clear=False):
+                self.assertEqual(_resolve_repair_temp_parent(None), str(runner_tmp))
+            with patch.dict(os.environ, {"RUNNER_TEMP": ""}, clear=False):
+                self.assertEqual(_resolve_repair_temp_parent(runner_tmp / "trace.jsonl"), str(runner_tmp))
 
         # 6. Issue body extraction for /ai-fix
         issue_body = (
