@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+from typing import Any
 
 from .common import list_release_ebuilds
 from .schema import AutomationConfig, PackageSpec
@@ -18,6 +19,99 @@ def resolve_target_atom(cfg: AutomationConfig, pkg: str, *, live: bool = False) 
     if (cfg.repo_root / pkg / f"{pn}-9999.ebuild").exists():
         return f"={pkg}-9999"
     return pkg
+
+
+def describe_build_params(
+    cfg: AutomationConfig,
+    pkg: str,
+    *,
+    live: bool = False,
+    python_target: str = "",
+) -> dict[str, Any]:
+    """Return the exact Portage build & smoke-test parameters used by CI for a package."""
+    spec = cfg.packages.get(pkg)
+    if spec is None:
+        return {}
+    atom = resolve_target_atom(cfg, pkg, live=live)
+    mode = spec.build.mode
+    use_list = list(spec.build.effective_use_sets()[0])
+    if mode == "emerge-full" and spec.build.test and "test" not in use_list:
+        use_list.append("test")
+    if python_target and f"python_targets_{python_target}" not in use_list:
+        use_list.append(f"python_targets_{python_target}")
+    binpkg_opts = (
+        f"--usepkg --getbinpkg --usepkg-exclude={pkg} --binpkg-changed-deps=y"
+        if cfg.build.use_binhost
+        else ""
+    )
+    emerge_cmd = (
+        f"emerge --pretend --verbose {atom}"
+        if mode == "dep-resolve"
+        else f"emerge --verbose --oneshot {binpkg_opts} --autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y {atom}".replace("  ", " ")
+    )
+    return {
+        "atom": atom,
+        "build_mode": mode,
+        "use": use_list,
+        "test": bool(mode == "emerge-full" and spec.build.test),
+        "live": bool(live or atom.endswith("-9999")),
+        "python_target": python_target,
+        "extra_pkgs": list(spec.build.extra_pkgs),
+        "smoke_test_script": spec.smoke_test_script,
+        "emerge_cmd": emerge_cmd,
+    }
+
+
+def _render_target_portage_setup(
+    spec: PackageSpec,
+    *,
+    atom: str,
+    emerge_common_opts: str,
+    python_target: str = "",
+) -> list[str]:
+    """Render target package USE / FEATURES=test / PYTHON_TARGETS setup shared by build-test & cold repair."""
+    pkg = spec.pkg
+    mode = spec.build.mode
+    lines: list[str] = []
+    if mode in ("emerge-full", "emerge-bin"):
+        target_use = list(spec.build.use)
+        if mode == "emerge-full" and spec.build.test:
+            # Enable USE=test in package.use so Portage installs test? ( ... ) BDEPENDs
+            # (e.g. pytest / pyqt6[testlib]); package.env FEATURES=test alone runs src_test
+            # after dep-calc without pulling test dependencies.
+            if "test" not in target_use:
+                target_use.append("test")
+            lines.append(f"echo {shlex.quote(pkg + ' run-tests.conf')} > /etc/portage/package.env/target")
+        if python_target:
+            target_use.append(f"python_targets_{python_target}")
+        if target_use:
+            lines.append(
+                f"echo {shlex.quote(pkg + ' ' + ' '.join(target_use))} > /etc/portage/package.use/10-target"
+            )
+        if python_target:
+            lines += [
+                "mkdir -p /etc/portage/profile",
+                f"echo {shlex.quote(f'-python_targets_{python_target}')} >> /etc/portage/profile/use.stable.mask",
+                'echo "dev-lang/python ~${GENTOO_ARCH}" >> /etc/portage/package.accept_keywords/overlay',
+                "# Prefer single-target mode for dev-python/* + target pkg so heavy deps (pyqt6/cython/lxml)",
+                "# compile once instead of twice; auto-fallback to additive mode if dep resolution fails.",
+                "cat > /etc/portage/package.use/00-python-target <<'PYTARGET'",
+                f"dev-python/* PYTHON_TARGETS: -* {python_target}",
+                f"{pkg} PYTHON_TARGETS: -* {python_target}",
+                "PYTARGET",
+                f"if emerge {emerge_common_opts} --pretend --autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y {shlex.quote(atom)} >/dev/null 2>&1; then",
+                f"  echo 'Using single-target PYTHON_TARGETS={python_target} for dev-python/* and {pkg}'",
+                "else",
+                f"  echo 'Single-target {python_target} probe failed; falling back to additive PYTHON_TARGETS'",
+                "  rm -f /etc/portage/package.use/zz-autounmask",
+                f"  echo {shlex.quote(f'*/* PYTHON_TARGETS: {python_target}')} > /etc/portage/package.use/00-python-target",
+                "fi",
+            ]
+    elif mode == "kernel-sources":
+        first_flags = " ".join(spec.build.effective_use_sets()[0])
+        if first_flags:
+            lines.append(f"echo {shlex.quote(pkg + ' ' + first_flags)} > /etc/portage/package.use/target")
+    return lines
 
 
 def _render_smoke_block(
@@ -190,39 +284,12 @@ def render_container_test_script(
             f"emerge --pretend --verbose {shlex.quote(atom)}",
         ]
     elif mode in ("emerge-full", "emerge-bin"):
-        target_use = list(spec.build.use)
-        if mode == "emerge-full" and spec.build.test:
-            # Enable USE=test in package.use so Portage installs test? ( ... ) BDEPENDs
-            # (e.g. pytest / pyqt6[testlib]); package.env FEATURES=test alone runs src_test
-            # after dep-calc without pulling test dependencies.
-            if "test" not in target_use:
-                target_use.append("test")
-            lines.append(f"echo {shlex.quote(pkg + ' run-tests.conf')} > /etc/portage/package.env/target")
-        if python_target:
-            target_use.append(f"python_targets_{python_target}")
-        if target_use:
-            lines.append(
-                f"echo {shlex.quote(pkg + ' ' + ' '.join(target_use))} > /etc/portage/package.use/10-target"
-            )
-        if python_target:
-            lines += [
-                "mkdir -p /etc/portage/profile",
-                f"echo {shlex.quote(f'-python_targets_{python_target}')} >> /etc/portage/profile/use.stable.mask",
-                'echo "dev-lang/python ~${GENTOO_ARCH}" >> /etc/portage/package.accept_keywords/overlay',
-                "# Prefer single-target mode for dev-python/* + target pkg so heavy deps (pyqt6/cython/lxml)",
-                "# compile once instead of twice; auto-fallback to additive mode if dep resolution fails.",
-                "cat > /etc/portage/package.use/00-python-target <<'PYTARGET'",
-                f"dev-python/* PYTHON_TARGETS: -* {python_target}",
-                f"{pkg} PYTHON_TARGETS: -* {python_target}",
-                "PYTARGET",
-                f"if emerge {emerge_common_opts} --pretend --autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y {shlex.quote(atom)} >/dev/null 2>&1; then",
-                f"  echo 'Using single-target PYTHON_TARGETS={python_target} for dev-python/* and {pkg}'",
-                "else",
-                f"  echo 'Single-target {python_target} probe failed; falling back to additive PYTHON_TARGETS'",
-                "  rm -f /etc/portage/package.use/zz-autounmask",
-                f"  echo {shlex.quote(f'*/* PYTHON_TARGETS: {python_target}')} > /etc/portage/package.use/00-python-target",
-                "fi",
-            ]
+        lines += _render_target_portage_setup(
+            spec,
+            atom=atom,
+            emerge_common_opts=emerge_common_opts,
+            python_target=python_target,
+        )
         lines += [
             f"echo '=== [{mode}] Installing dependencies & building {atom} ==='",
             f"emerge {emerge_common_opts} --autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y {shlex.quote(atom)}",
@@ -351,6 +418,8 @@ def render_repair_container_entrypoint(
     *,
     pkg: str,
     hot_scene: bool = False,
+    python_target: str = "",
+    live: bool = False,
     overlay_mount: str = "/overlay",
     prompt_mount: str = "/repair-prompt.md",
     merry_bin_mount: str = "/usr/local/bin/merry",
@@ -380,10 +449,26 @@ def render_repair_container_entrypoint(
             "NPROC=$(nproc)",
             'echo "MAKEOPTS=\\"-j${NPROC}\\"" >> /etc/portage/make.conf',
             f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
+            "echo 'FEATURES=\"test\"' > /etc/portage/env/run-tests.conf",
             "if find /var/cache/binpkgs -name '*.gpkg.tar' -print -quit 2>/dev/null | grep -q .; then",
             "  emaint binhost --fix >/dev/null 2>&1 || true",
             "fi",
         ]
+        spec = cfg.packages.get(pkg)
+        if spec is not None:
+            atom = resolve_target_atom(cfg, pkg, live=live)
+            emerge_binpkg_opts = (
+                f"--usepkg --getbinpkg --usepkg-exclude={shlex.quote(pkg)} --binpkg-changed-deps=y"
+                if cfg.build.use_binhost
+                else ""
+            )
+            emerge_common_opts = f"--verbose --oneshot --jobs=${{NPROC}} --load-average=${{NPROC}} {emerge_binpkg_opts}".strip()
+            lines += _render_target_portage_setup(
+                spec,
+                atom=atom,
+                emerge_common_opts=emerge_common_opts,
+                python_target=python_target,
+            )
 
     lines += [
         f"cd {shlex.quote(overlay_mount)}",

@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .builder import render_repair_container_entrypoint
+from .builder import describe_build_params, render_repair_container_entrypoint
 from .common import BumpError, run
 from .context import FailureContext
 from .schema import AutomationConfig
@@ -216,22 +216,35 @@ def render_repair_prompt(
     """Render a concise, actionable Markdown repair task prompt from FailureContext."""
     allowed = [f"`{ctx.pkg}/`", *(f"`{p}`" for p in cfg.ai_repair.allowed_extra_paths)]
     spec = cfg.packages.get(ctx.pkg)
+    build_params = describe_build_params(cfg, ctx.pkg, live=ctx.live, python_target=ctx.python_target)
     smoke_path = f"/overlay/{spec.smoke_test_script}" if (spec and spec.smoke_test_script) else ""
+    verify_cmd = build_params.get(
+        "emerge_cmd",
+        f"emerge --verbose --oneshot --usepkg --getbinpkg --usepkg-exclude={ctx.pkg} {ctx.pkg}",
+    )
     scene_note = (
         "You are running directly inside a snapshot of the failed Gentoo `stage3` container. "
         "Dependencies are already installed and the failed build tree is preserved under `/var/tmp/portage/`. "
         "Inspect `/var/tmp/portage/*/*/work` and `/var/tmp/portage/*/*/temp/build.log`, fix the package, "
-        "and verify directly inside this container (e.g. `ebuild /overlay/<pkg>/<pf>.ebuild clean prepare compile test` and `emerge`)."
+        f"and verify directly inside this container (`{verify_cmd}` or `ebuild` phases)."
         if hot_scene
-        else "You are running inside a Gentoo `stage3` container with `/var/db/repos/gentoo`, "
-        "Gentoo official binhost, and cached CI binpkgs configured. "
-        "Inspect the failure below, fix the package, and verify directly inside this container using `ebuild` / `emerge --usepkg --getbinpkg`."
+        else "You are running inside a Gentoo `stage3` container preconfigured with `/var/db/repos/gentoo`, "
+        "Gentoo official binhost, cached CI binpkgs, and this package's exact CI Portage settings (`USE`, `FEATURES=test`, `PYTHON_TARGETS`). "
+        f"Inspect the failure below, fix the package, and verify directly inside this container (`{verify_cmd}`)."
     )
-    smoke_step = (
-        f"Run the package smoke test (`bash {smoke_path}`) after installing to confirm end-to-end integration passes."
-        if smoke_path
-        else "Verify the installed files/binaries work cleanly after emerging."
-    )
+    if smoke_path and ctx.python_target:
+        epython = ctx.python_target.replace("_", ".")
+        smoke_step = (
+            f"Run the package smoke test (`EPYTHON={epython} bash {smoke_path}`) after installing "
+            "to confirm end-to-end integration passes."
+        )
+    elif smoke_path:
+        smoke_step = (
+            f"Run the package smoke test (`bash {smoke_path}`) after installing "
+            "to confirm end-to-end integration passes."
+        )
+    else:
+        smoke_step = "Verify the installed files/binaries work cleanly after emerging."
 
     sections = [
         f"# Unattended Autonomous Repair Task: `{ctx.pkg}`",
@@ -246,7 +259,7 @@ def render_repair_prompt(
         "1. Identify the root cause from the failure logs and container build tree.",
         f"2. Apply the minimal, clean fix strictly within allowed writable paths ({', '.join(allowed)}).",
         "3. If `SRC_URI` or distfiles changed, update the thin `Manifest` (`DIST` entries with `BLAKE2B` + `SHA512`).",
-        f"4. Verify the build and tests actually pass inside this container (`emerge --verbose --oneshot --usepkg --getbinpkg --usepkg-exclude={ctx.pkg} ...` or `ebuild` phases).",
+        f"4. Verify the build and tests actually pass inside this container (`{verify_cmd}`).",
         f"5. {smoke_step}",
         "6. Leave the repaired files cleanly on disk under `/overlay` (do NOT run `git commit` or `git push`) and summarize the root cause, fix, and verification commands run.",
         "",
@@ -256,6 +269,23 @@ def render_repair_prompt(
         f"- **Version transition**: `{ctx.local_ver}` -> `{ctx.target_ver}`",
         f"- **Latest ebuild**: `{ctx.ebuild_path or '(unknown)'}`",
         f"- **Allowed writable paths**: {', '.join(allowed)}",
+    ]
+    if build_params:
+        use_str = " ".join(build_params["use"]) if build_params["use"] else "(default)"
+        sections += [
+            "",
+            "## Exact CI Build & Reproduction Parameters",
+            f"- **Target atom**: `{build_params['atom']}`",
+            f"- **Build mode**: `{build_params['build_mode']}` (`test={str(build_params['test']).lower()}`, `live={str(build_params['live']).lower()}`)",
+            f"- **USE flags**: `{use_str}`",
+            *(
+                [f"- **PYTHON_TARGET**: `{build_params['python_target']}` (already configured in `/etc/portage/package.use/00-python-target`)"]
+                if build_params["python_target"]
+                else []
+            ),
+            f"- **Reproduce / verify command**: `{verify_cmd}`",
+        ]
+    sections += [
         "",
         "## Environment & Rules",
         f"- {scene_note}",
@@ -268,6 +298,8 @@ def render_repair_prompt(
         ctx.summary.strip() or "(no summary)",
         "```",
     ]
+    if ctx.ebuild_content.strip():
+        sections += ["", f"## Current Ebuild (`{ctx.ebuild_path or ctx.pkg}`)", "```bash", ctx.ebuild_content.strip(), "```"]
     if ctx.git_diff.strip():
         sections += ["", "## Current Git Diff", "```diff", ctx.git_diff.strip(), "```"]
     for name, content in ctx.logs.items():
@@ -414,7 +446,13 @@ def _run_container_merry(
 ) -> subprocess.CompletedProcess[str] | dict[str, Any]:
     entry_path = tmp_dir / "run-repair.sh"
     entry_path.write_text(
-        render_repair_container_entrypoint(cfg, pkg=ctx.pkg, hot_scene=hot_scene),
+        render_repair_container_entrypoint(
+            cfg,
+            pkg=ctx.pkg,
+            hot_scene=hot_scene,
+            python_target=ctx.python_target,
+            live=ctx.live,
+        ),
         encoding="utf-8",
     )
     entry_path.chmod(0o755)

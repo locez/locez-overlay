@@ -279,6 +279,8 @@ def _cmd_collect_context(cfg: AutomationConfig, args: argparse.Namespace) -> int
         run_url=args.run_url,
         log_files=log_map,
         issue_body=issue_body,
+        python_target=args.python_target,
+        live=args.live,
     )
     ctx.write(Path(args.out))
     print(f"Wrote FailureContext to {args.out}")
@@ -302,6 +304,8 @@ def _cmd_notify(cfg: AutomationConfig, args: argparse.Namespace) -> int:
         local_ver=args.local_ver,
         target_ver=args.target_ver,
         stage=args.stage,
+        python_target=args.python_target,
+        live=args.live,
     )
     _emit(res)
     return 0
@@ -483,6 +487,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-url", default="")
     p.add_argument("--log", action="append", default=[], help="name=path log files to attach")
     p.add_argument("--issue-body-file", default="", help="Optional GitHub Issue body markdown to extract summary/log excerpts")
+    p.add_argument("--python-target", default="", help="Optional PYTHON_TARGETS impl (e.g. python3_15)")
+    p.add_argument("--live", action="store_true", help="Failure occurred while building 9999 live ebuild")
     p.add_argument("--out", required=True)
     p.set_defaults(func=_cmd_collect_context)
 
@@ -498,6 +504,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--local-ver", default="")
     p.add_argument("--target-ver", default="")
     p.add_argument("--stage", default="")
+    p.add_argument("--python-target", default="", help="Optional PYTHON_TARGETS impl for structured issue metadata")
+    p.add_argument("--live", action="store_true", help="Indicate 9999 live ebuild build in structured issue metadata")
     p.set_defaults(func=_cmd_notify)
 
     p = sub.add_parser("parse-issue-meta", help="Extract structured metadata from a GitHub Issue body/title")

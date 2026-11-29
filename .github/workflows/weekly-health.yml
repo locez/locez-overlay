@@ -139,5 +139,6 @@ jobs:
             --title "9999 live ebuild build/test failed (${{ matrix.arch }})" \
             --detail "$TAIL" \
             --stage "weekly-live" \
+            --live \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           exit 1

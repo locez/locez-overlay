@@ -440,8 +440,14 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
 
             # 4. Hot and cold container entrypoints are valid bash
             for hot in (True, False):
-                script = render_repair_container_entrypoint(cfg, pkg="dev-python/qasync", hot_scene=hot)
+                script = render_repair_container_entrypoint(
+                    cfg, pkg="app-misc/bilihud", hot_scene=hot, python_target="python3_15", live=True
+                )
                 self.assertIn("/usr/local/bin/merry --sandbox off --trust-workspace yes --always-approve run --no-preferences -", script)
+                if not hot:
+                    self.assertIn("app-misc/bilihud run-tests.conf", script)
+                    self.assertIn("python_targets_python3_15", script)
+                    self.assertIn("00-python-target", script)
                 sp = root / f"entry-{hot}.sh"
                 sp.write_text(script, encoding="utf-8")
                 subprocess.run(["bash", "-n", str(sp)], check=True)
@@ -469,20 +475,43 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             # 5. Disabled by default unless force=True
             ctx_path = root / "ctx.json"
             ctx = FailureContext(
-                pkg="dev-python/qasync",
+                pkg="app-misc/bilihud",
                 stage="build-test",
-                local_ver="0.28.0",
-                target_ver="0.29.0",
+                local_ver="python3_{13..14}",
+                target_ver="python3_{13..15}",
                 summary="pytest failed",
+                ebuild_path="app-misc/bilihud/bilihud-9999.ebuild",
+                ebuild_content="EAPI=8\nPYTHON_COMPAT=( python3_{13..15} )\n",
+                python_target="python3_15",
+                live=True,
             )
             ctx.write(ctx_path)
             res = run_ai_repair(cfg, ctx_path, force=False)
             self.assertEqual(res["status"], "disabled")
             prompt_text = render_repair_prompt(ctx, cfg, hot_scene=True)
-            self.assertIn("dev-python/qasync", prompt_text)
+            self.assertIn("app-misc/bilihud", prompt_text)
             self.assertIn("fully unattended, non-interactive CI job", prompt_text)
             self.assertIn("do NOT exit early before closing the full fix-and-verify loop", prompt_text)
-            self.assertIn("/overlay/.github/smoke/dev-python/qasync.sh", prompt_text)
+            self.assertIn("/overlay/.github/smoke/app-misc/bilihud.sh", prompt_text)
+            self.assertIn("Exact CI Build & Reproduction Parameters", prompt_text)
+            self.assertIn("PYTHON_TARGET**: `python3_15`", prompt_text)
+            self.assertIn("Current Ebuild (`app-misc/bilihud/bilihud-9999.ebuild`)", prompt_text)
+            self.assertIn("PYTHON_COMPAT=( python3_{13..15} )", prompt_text)
+
+            # Verify structured issue metadata carries build reproduction params
+            structured = format_issue_meta(
+                {
+                    "pkg": "app-misc/bilihud",
+                    "python_target": "python3_15",
+                    "live": True,
+                    "use": ["test", "python_targets_python3_15"],
+                    "run_id": "45951462263",
+                }
+            )
+            parsed_struct = parse_issue_meta(structured)
+            self.assertEqual(parsed_struct["python_target"], "python3_15")
+            self.assertEqual(parsed_struct["live"], "true")
+            self.assertEqual(parsed_struct["use"], "test python_targets_python3_15")
 
             # Docker-out-of-Docker safety: repair temp mounts prefer RUNNER_TEMP over container-local /tmp
             from unittest.mock import patch

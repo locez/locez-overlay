@@ -27,6 +27,10 @@ inputs:
     description: "Optional PYTHON_TARGETS impl to validate"
     required: false
     default: ""
+  live:
+    description: "Verify 9999 live ebuild"
+    required: false
+    default: "false"
   distdir:
     description: "Optional pre-fetched distfiles directory"
     required: false
@@ -272,6 +276,7 @@ runs:
       uses: ./.github/actions/gentoo-build-test
       with:
         package: ${{ inputs.package }}
+        live: ${{ inputs.live }}
         python-target: ${{ inputs.python-target }}
         log-dir: ${{ inputs.log-dir }}
         distdir: ${{ inputs.distdir }}

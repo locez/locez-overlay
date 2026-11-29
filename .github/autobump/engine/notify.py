@@ -12,27 +12,43 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .builder import describe_build_params
 from .common import USER_AGENT, run
 from .schema import AutomationConfig
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _ISSUE_META_RE = re.compile(r"<!--\s*autobump-meta:\s*(\{.*?\})\s*-->", re.S)
+_RUN_ID_URL_RE = re.compile(r"/actions/runs/([0-9]+)\b")
 
 
-def format_issue_meta(meta: dict[str, str]) -> str:
+def format_issue_meta(meta: dict[str, Any]) -> str:
     """Serialize structured machine-readable metadata embedded in a GitHub Issue body."""
-    cleaned = {k: str(v) for k, v in sorted(meta.items()) if v}
+    cleaned: dict[str, Any] = {}
+    for k, v in sorted(meta.items()):
+        if v is None or v == "" or v is False or v == []:
+            continue
+        cleaned[k] = v
     return f"<!-- autobump-meta: {json.dumps(cleaned, ensure_ascii=False, separators=(',', ':'))} -->"
 
 
 def parse_issue_meta(body: str, *, title: str = "", label: str = "") -> dict[str, str]:
-    """Extract structured issue metadata, with legacy title regex fallback for older issues."""
+    """Extract structured issue metadata from `<!-- autobump-meta: {...} -->`."""
     m = _ISSUE_META_RE.search(body or "")
     if m:
         try:
             data = json.loads(m.group(1))
             if isinstance(data, dict):
-                return {str(k): str(v) for k, v in data.items() if v is not None}
+                out: dict[str, str] = {}
+                for k, v in data.items():
+                    if v is None:
+                        continue
+                    if isinstance(v, bool):
+                        out[str(k)] = "true" if v else "false"
+                    elif isinstance(v, list):
+                        out[str(k)] = " ".join(str(x) for x in v)
+                    else:
+                        out[str(k)] = str(v)
+                return out
         except json.JSONDecodeError:
             pass
 
@@ -268,6 +284,8 @@ def notify_event(
     local_ver: str = "",
     target_ver: str = "",
     stage: str = "",
+    python_target: str = "",
+    live: bool = False,
 ) -> dict[str, Any]:
     """Dispatch event to configured channels (GitHub Issue + Telegram)."""
     out: dict[str, Any] = {"event": event, "pkg": pkg, "github": None, "telegram": False}
@@ -275,10 +293,25 @@ def notify_event(
     link = pr_url or run_url
 
     if event in ("failed", "zfs_unlocked", "health_alert") and cfg.notify.github_issue:
+        build_params = describe_build_params(cfg, pkg, live=live, python_target=python_target)
         gh_title = f"[{cfg.notify.github_label}] {pkg}: {title}"
         gh_body = f"{mention}{title}\n\n"
         if detail:
             gh_body += f"```\n{detail.strip()[:4000]}\n```\n\n"
+        if build_params:
+            use_str = " ".join(build_params["use"]) if build_params["use"] else "(default)"
+            param_lines = [
+                "### Build Parameters",
+                f"- **Atom**: `{build_params['atom']}`",
+                f"- **Mode**: `{build_params['build_mode']}` (`test={str(build_params['test']).lower()}`, `live={str(build_params['live']).lower()}`)",
+                f"- **USE**: `{use_str}`",
+            ]
+            if build_params["python_target"]:
+                param_lines.append(f"- **PYTHON_TARGET**: `{build_params['python_target']}`")
+            if build_params["smoke_test_script"]:
+                param_lines.append(f"- **Smoke test**: `{build_params['smoke_test_script']}`")
+            param_lines.append(f"- **Command**: `{build_params['emerge_cmd']}`")
+            gh_body += "\n".join(param_lines) + "\n\n"
         if log_excerpt:
             gh_body += (
                 "<details>\n"
@@ -290,12 +323,20 @@ def notify_event(
             gh_body += f"Workflow run: {run_url}\n"
         if event == "failed":
             gh_body += "\n_Comment `/ai-fix` to trigger an AI repair Draft PR attempt._\n"
-        meta = {
+        run_m = _RUN_ID_URL_RE.search(run_url or "")
+        meta: dict[str, Any] = {
             "event": event,
             "pkg": pkg,
             "local_ver": local_ver,
             "target_ver": target_ver,
             "stage": stage,
+            "python_target": python_target,
+            "live": live or bool(build_params.get("live")),
+            "run_id": run_m.group(1) if run_m else "",
+            "atom": build_params.get("atom", ""),
+            "build_mode": build_params.get("build_mode", ""),
+            "use": build_params.get("use", []),
+            "test": bool(build_params.get("test")),
         }
         gh_body += f"\n{format_issue_meta(meta)}\n"
         out["github"] = upsert_github_failure_issue(cfg, pkg=pkg, title=gh_title, body=gh_body)

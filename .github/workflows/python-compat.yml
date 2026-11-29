@@ -170,6 +170,7 @@ jobs:
             --target-ver "${{ matrix.new_compat }}" \
             --summary "$SUMMARY" \
             --run-url "$RUN_URL" \
+            --python-target "$MAX_T" \
             "${LOG_ARGS[@]}" \
             --out "${{ runner.temp }}/failure-context.json"
 
@@ -181,6 +182,7 @@ jobs:
             --local-ver "${{ matrix.old_compat }}" \
             --target-ver "${{ matrix.new_compat }}" \
             --stage "$STAGE" \
+            --python-target "$MAX_T" \
             --log-file "${{ runner.temp }}/py-build-logs/build.log" \
             --log-file "${{ runner.temp }}/py-build-logs/console.log" \
             --run-url "$RUN_URL"

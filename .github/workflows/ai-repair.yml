@@ -16,6 +16,15 @@ on:
         description: "Failure summary / hint for the AI agent"
         required: false
         default: "Manual /ai-fix request"
+      python_target:
+        description: "Optional PYTHON_TARGETS impl (e.g. python3_15)"
+        required: false
+        default: ""
+      live:
+        description: "Repair 9999 live ebuild"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   repair:
@@ -53,12 +62,16 @@ jobs:
         run: |
           set -euo pipefail
           ORIG_RUN_ID=""
+          PYTHON_TARGET=""
+          IS_LIVE="false"
           ISSUE_BODY_ARGS=()
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             PKG="${{ inputs.package }}"
             LOCAL_VER="unknown"
             TARGET="${{ inputs.target_ver }}"
             SUMMARY="${{ inputs.summary }}"
+            PYTHON_TARGET="${{ inputs.python_target }}"
+            IS_LIVE="${{ inputs.live }}"
           else
             printf '%s' "$ISSUE_BODY" > "${{ runner.temp }}/issue-body.md"
             ISSUE_BODY_ARGS=(--issue-body-file "${{ runner.temp }}/issue-body.md")
@@ -69,6 +82,8 @@ jobs:
             LOCAL_VER=$(echo "$META" | jq -r '.local_ver // "unknown"')
             TARGET=$(echo "$META" | jq -r '.target_ver // empty')
             ORIG_RUN_ID=$(echo "$META" | jq -r '.run_id // empty')
+            PYTHON_TARGET=$(echo "$META" | jq -r '.python_target // empty')
+            IS_LIVE=$(echo "$META" | jq -r '.live // "false"')
             SUMMARY="Triggered via /ai-fix on issue #${{ github.event.issue.number }}: ${ISSUE_TITLE}"
           fi
           if [ -z "$PKG" ]; then
@@ -79,6 +94,8 @@ jobs:
           echo "pkg=$PKG" >> "$GITHUB_OUTPUT"
           echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "python_target=$PYTHON_TARGET" >> "$GITHUB_OUTPUT"
+          echo "live=$IS_LIVE" >> "$GITHUB_OUTPUT"
 
           # Best-effort: download original failure-context artifact from the failed workflow run if still retained
           if [ -n "$ORIG_RUN_ID" ]; then
@@ -92,15 +109,20 @@ jobs:
             fi
           fi
 
-          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
-            --pkg "$PKG" \
-            --stage "manual-ai-fix" \
-            --local-ver "${LOCAL_VER:-unknown}" \
-            --target-ver "${TARGET:-latest}" \
-            --summary "$SUMMARY" \
-            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            "${ISSUE_BODY_ARGS[@]}" \
+          CTX_ARGS=(
+            collect-context
+            --pkg "$PKG"
+            --stage "manual-ai-fix"
+            --local-ver "${LOCAL_VER:-unknown}"
+            --target-ver "${TARGET:-latest}"
+            --summary "$SUMMARY"
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            "${ISSUE_BODY_ARGS[@]}"
             --out "${{ runner.temp }}/failure-context.json"
+          )
+          [ -n "$PYTHON_TARGET" ] && CTX_ARGS+=(--python-target "$PYTHON_TARGET")
+          [ "$IS_LIVE" = "true" ] && CTX_ARGS+=(--live)
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${CTX_ARGS[@]}"
 
       - name: Run guarded AI repair, verify & open Draft PR
         uses: ./.github/actions/ai-repair-flow
@@ -119,6 +141,8 @@ jobs:
             - **Manual review required**
             - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           notify-title: "AI Draft PR ready"
+          python-target: ${{ steps.prep.outputs.python_target }}
+          live: ${{ steps.prep.outputs.live }}
           log-dir: ${{ runner.temp }}/ai-build-logs
           issue-number: ${{ github.event_name == 'issue_comment' && github.event.issue.number || '' }}
           force: "true"

@@ -47,6 +47,8 @@ class FailureContext:
     ebuild_content: str = ""
     git_diff: str = ""
     logs: dict[str, str] = field(default_factory=dict)
+    python_target: str = ""
+    live: bool = False
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_json(self) -> str:
@@ -83,6 +85,8 @@ def collect_failure_context(
     run_url: str = "",
     log_files: dict[str, Path] | None = None,
     issue_body: str = "",
+    python_target: str = "",
+    live: bool = False,
     max_log_chars: int = 8000,
 ) -> FailureContext:
     ebuild_path = ""
@@ -130,4 +134,6 @@ def collect_failure_context(
         ebuild_content=ebuild_content,
         git_diff=git_diff,
         logs=logs,
+        python_target=python_target,
+        live=live,
     )
