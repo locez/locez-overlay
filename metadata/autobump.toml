@@ -83,6 +83,20 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }
 
+[packages."app-misc/herdr-core"]
+detect = { type = "nvchecker", source = "github", github = "herdrdev/herdr-core", use_max_tag = true, include_regex = "v[0-9]+\\.[0-9]+\\.[0-9]+", prefix = "v" }
+strategy = { type = "rust-vendor", submodules = ["vendor/ghostty"], zig = { manifest_dir = "vendor/ghostty", deps = ["simdutf", "highway", "wuffs", "zlib", "translate_c", "iterm2_themes"] } }
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-full", test = false }
+
+[packages."app-misc/herdr-core-bin"]
+detect = { type = "nvchecker", source = "regex", url = "https://releases.herdr.dev/core/latest.json", regex = '"version"\s*:\s*"([0-9]+(?:\.[0-9]+)+)"' }
+strategy = { type = "github-release", url_template = "https://releases.herdr.dev/core/{ver}/herdr-core-linux-x86_64.tar.gz", dist_template = "herdr-core-bin-{ver}-amd64.tar.gz", extra_dists = [{ url_template = "https://releases.herdr.dev/core/{ver}/herdr-core-linux-aarch64.tar.gz", dist_template = "herdr-core-bin-{ver}-arm64.tar.gz" }] }
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-bin" }
+
 [packages."dev-python/pure-protobuf"]
 detect = { type = "nvchecker", source = "pypi", pypi = "pure-protobuf" }
 strategy = "pypi"
