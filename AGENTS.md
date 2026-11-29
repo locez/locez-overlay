@@ -11,22 +11,24 @@ This document is the primary operating manual for human maintainers and AI codin
 - **Directory map**:
   - `<category>/<package>/` — Gentoo ebuilds, thin `Manifest` (`DIST` entries only), `metadata.xml`, optional `files/`.
   - `licenses/` — Custom licenses absent from main `gentoo` tree (e.g. `Tencent-QQ`, `Tencent-Weixin`, `QQMusic-EULA`).
-  - `metadata/autobump.toml` — Single declarative source of truth for all package automation, build/test modes, retention policies, and notifications.
-  - `.github/smoke/<category>/<pn>.sh` — Multi-line integration smoke-test scripts (shared helpers in `.github/smoke/_shared/`).
+  - `metadata/autobump.toml` (plus optional `metadata/autobump.d/**/*.toml`) — Single declarative source of truth for all package automation, build/test modes, retention policies, and notifications.
+  - `.github/smoke/<category>/<pn>.sh` — Multi-line integration smoke-test scripts (shared helpers in `.github/smoke/_shared/`; editing a `_shared/` helper automatically triggers tests for all referencing packages).
+  - `.github/autobump/README.md` — Public architecture, trigger matrix, and contributor documentation.
   - `.github/autobump/engine/` — 100% overlay-agnostic Python automation engine (stdlib only, Python 3.11+).
-  - `.github/autobump/engine/plugins/` — Registered bump strategies (`pypi`, `github-release`, `cider`, `proton-ge`, `dwproton`, `tencent-qq`, `qqmusic`, `wechat`, `feishu`, `dingtalk`, `wps-office`, `go-vendor`, `rust-vendor`, `rust-crates`, `zig-vendor`, `kernel-xanmod`, `kernel-cachyos`).
-  - `overlay.distfiles_repo` (`locez/locez-overlay-distfiles`) — Dedicated public GitHub repo hosting Go/Rust `${P}-deps.tar.xz` tarballs under release tag `${CATEGORY}-${PN}-${PV}`.
-  - `.github/autobump/tests/test_engine.py` — Zero-dependency `unittest` suite.
-  - `.github/actions/gentoo-build-test/action.yml` — Reusable Composite Action running real `gentoo/stage3` builds + smoke tests (or full-overlay `mode: health-check`) with daily Portage tree cache and weekly CI binpkg cache.
+  - `.github/autobump/engine/plugins/` — `StrategyPlugin`-registered bump strategies (`pypi`, `github-release`, `cider`, `proton-ge`, `dwproton`, `tencent-qq`, `qqmusic`, `wechat`, `feishu`, `dingtalk`, `wps-office`, `go-vendor`, `rust-vendor`, `rust-crates`, `zig-vendor`, `kernel-xanmod`, `kernel-cachyos`).
+  - `.github/worker/` — Zero-dependency Cloudflare Worker (`overlay.locez.com`) 302 signing redirector for QQ/WPS (`worker.js` + `worker.test.mjs`).
+  - `overlay.distfiles_repo` (`locez/locez-overlay-distfiles`) — Dedicated public GitHub repo hosting Go/Rust/Zig `${P}-deps.tar.xz` tarballs under release tag `${CATEGORY}-${PN}-${PV}`.
+  - `.github/autobump/tests/test_engine.py` — Zero-dependency `unittest` suite (also enforces architectural guardrails & Python↔Worker signing contracts).
+  - `.github/actions/gentoo-build-test/action.yml` — Reusable Composite Action running real `gentoo/stage3` builds + smoke tests (`mode: build-test`) or full-overlay dep-resolve + URL probes (`mode: health-check`) with daily Portage tree cache and weekly CI binpkg cache.
   - `.github/actions/ai-repair-flow/action.yml` — Reusable Composite Action encapsulating guarded AI repair -> `pkgcheck` -> `stage3` -> Draft PR & notification.
   - `.github/workflows/`:
-    - `pkgcheck.yml` — Unit tests + `pkgcheck --net` on push/PR/weekly.
-    - `build-test.yml` — Real `gentoo/stage3` build & smoke-test for changed packages on PRs and direct pushes to `master` (skipping `github-actions[bot]` events; plus manual `workflow_dispatch`).
-    - `autobump.yml` + `_autobump-package.yml` — Scheduled/manual version detection fanning out into per-package reusable pipelines (`bump` -> `pkgcheck` -> `stage3` X64 -> independent ARM64 verification -> `publish-pr`/`merge-pr` or deduped failure Issue/Telegram + `ai-repair-flow`).
+    - `pkgcheck.yml` — Unit tests + Worker tests + YAML syntax check + `pkgcheck` (offline on push/PR, `--net` on weekly schedule).
+    - `build-test.yml` — Real `gentoo/stage3` build & smoke-test for changed packages on PRs and direct pushes to `master` (skipping `github-actions[bot]` events; plus manual `workflow_dispatch` and `workflow_call`).
+    - `autobump.yml` + `_autobump-package.yml` — Scheduled/manual version detection & ZFS unlock checks fanning out into independent per-package reusable pipelines (`bump` -> `pkgcheck` -> `stage3` X64 -> independent ARM64 verification -> `publish-pr`/`merge-pr` or deduped failure Issue/Telegram + `ai-repair-flow`).
     - `python-compat.yml` — Weekly/manual `PYTHON_COMPAT` sync against official Gentoo `profiles/desc/python_targets.desc` (adds latest active `python3_X`, drops EOL targets, verifies via `pkgcheck` + `stage3`, auto-merges on pass).
-    - `weekly-health.yml` — Weekly live (`9999`) ebuild tests and kernel ZFS compatibility checks.
-    - `build-deps.yml` — Maintainer-triggered (`/build-deps` PR comment or `workflow_dispatch`) Go/Rust `${P}-deps.tar.xz` builder that resolves `__DEPS_TARBALL_URI__` placeholders, skips already-hosted tarballs, verifies via `pkgcheck` + `stage3`, and pushes the updated ebuild + `Manifest` back to the PR.
-    - `ai-repair.yml` — Manual `/ai-fix` Issue comment trigger for pluggable AI repair (Draft PR only).
+    - `weekly-health.yml` — Weekly full-overlay `dep-resolve` sweep + signer/upstream URL health probes (`gentoo-build-test` `mode: health-check`) and `9999` live ebuild builds across supported arches.
+    - `build-deps.yml` — Maintainer-triggered (`/build-deps` PR comment or `workflow_dispatch`) Go/Rust/Zig `${P}-deps.tar.xz` builder on ephemeral `ubuntu-latest` that resolves `__DEPS_TARBALL_URI__` placeholders, skips already-hosted tarballs, verifies via `pkgcheck` + `stage3`, and pushes the updated ebuild + `Manifest` back to the PR.
+    - `ai-repair.yml` — Manual `/ai-fix` Issue comment trigger using `parse-issue-meta` + `ai-repair-flow` (Draft PR only).
 
 ---
 
@@ -42,19 +44,20 @@ This document is the primary operating manual for human maintainers and AI codin
    ```bash
    pkgdev manifest <category>/<pn>   # or: ebuild <category>/<pn>/<pn>-<ver>.ebuild manifest
    ```
-3. **Register in `metadata/autobump.toml` & add a smoke test script** (mandatory for every package in the overlay):
-   - Add `[packages."<category>/<pn>"]` using only standard top-level keys (`detect`, `strategy`, `cadence`, `retention`, `policy`, `build`, `weekly_live_test`, optional `smoke_test_script`). Place all strategy-specific parameters inside `strategy = { type = "...", ... }`.
+3. **Register in `metadata/autobump.toml` & add a smoke test script** (mandatory — `test_engine.py` fails if any package on disk is missing from both `packages` and `health.untracked_packages`):
+   - Add `[packages."<category>/<pn>"]` (or a drop-in under `metadata/autobump.d/`) using only standard top-level keys (`detect`, `strategy`, `cadence`, `retention`, `policy`, `build`, `weekly_live_test`, optional `smoke_test_script`). Place all strategy-specific parameters inside `strategy = { type = "...", ... }`.
    - Create `.github/smoke/<category>/<pn>.sh` (auto-discovered by `schema.py`; inline `smoke_test` commands in `metadata/autobump.toml` are strictly disallowed).
    - If the package has a `9999` live ebuild, set `weekly_live_test = true`.
 4. **Preview the generated CI container script** to verify USE flags, test setup, and smoke test:
    ```bash
-   PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-build-script --pkg <category>/<pn>
+   PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-build-script \
+     --pkg <category>/<pn> --out /tmp/build-test.sh
    ```
 5. **Run all required local checks** (Section 6) before committing.
 
-### 2.2 Building & Hosting Go / Rust Offline Deps (`locez/locez-overlay-distfiles`)
+### 2.2 Building & Hosting Go / Rust / Zig Offline Deps (`locez/locez-overlay-distfiles`)
 
-Both Go (`go-vendor`) and Rust (`rust-vendor`) share a single offline dependency tarball convention hosted in `overlay.distfiles_repo` (`locez/locez-overlay-distfiles`):
+Go (`go-vendor`), Rust (`rust-vendor`), and Zig (`zig-vendor`, or hybrid `rust-vendor` + `zig`) share a single offline dependency tarball convention hosted in `overlay.distfiles_repo` (`locez/locez-overlay-distfiles`):
 
 - **Release tag**: `${CATEGORY}-${PN}-${PV}` (e.g. `net-misc-tsshd-0.1.10`)
 - **Asset filename**: `${P}-deps.tar.xz` (e.g. `tsshd-0.1.10-deps.tar.xz`)
@@ -65,6 +68,7 @@ Both Go (`go-vendor`) and Rust (`rust-vendor`) share a single offline dependency
 - **Tarball internal layout** (matches Gentoo eclasses natively — zero custom `src_unpack` boilerplate):
   - **Go (`inherit go-module`)**: `${P}/vendor/...` -> overlays directly into `${S}/vendor`.
   - **Rust (`inherit cargo`)**: `cargo_home/gentoo/...` -> overlays directly into `${ECARGO_VENDOR}`. If `Cargo.lock` includes git crates, `cargo_home/git-sources.toml` is bundled too; append `cat "${ECARGO_HOME}/git-sources.toml" >> "${ECARGO_HOME}/config.toml" || die` right after `cargo_src_unpack`.
+  - **Zig (`zig build --system`)**: `zig_packages/<hash>/...` -> passed via `--system "${WORKDIR}/zig_packages"`. Parsed and fetched in pure Python (`engine/deps/zig.py`), requiring **no** host `zig` binary. Can also be composed into a Rust tarball via `strategy = { type = "rust-vendor", zig = { manifest_dir = "...", deps = [...] } }`.
 - **PR Placeholder Convention (recommended for external contributors & agents without `DISTFILES_TOKEN`)**:
   - In `SRC_URI`, simply put **`__DEPS_TARBALL_URI__`** right after the upstream source URL:
     ```bash
@@ -81,9 +85,10 @@ Both Go (`go-vendor`) and Rust (`rust-vendor`) share a single offline dependency
 - **One-command local build & upload** (for maintainers with local `gh auth login`):
   ```bash
   PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py build-deps \
-    --pkg <category>/<pn> --ver <ver> --type go|rust \
+    --pkg <category>/<pn> --ver <ver> --type go|rust|zig \
     --src-url https://github.com/owner/repo/archive/refs/tags/v<ver>.tar.gz \
     [--go-build-target ./cmd/foo] [--cargo-manifest-dir subdir] \
+    [--zig-manifest-dir subdir] [--zig-deps dep1,dep2] \
     --upload
   ```
   Prints the exact `SRC_URI` and `DIST` `Manifest` lines. In GitHub Actions (`autobump.yml` and `build-deps.yml`), uploading to the separate `distfiles_repo` requires repository secret **`DISTFILES_TOKEN`** (a fine-grained PAT scoped ONLY to `locez/locez-overlay-distfiles` with `Contents: Read and write`).
@@ -91,13 +96,15 @@ Both Go (`go-vendor`) and Rust (`rust-vendor`) share a single offline dependency
 
 ### 2.3 Adding a New Autobump Strategy Plugin
 
-1. Add a module (or function) in `.github/autobump/engine/plugins/` implementing `Strategy = Callable[[BumpContext], str | None]`.
-   - Raise `BumpSkip("reason")` when an upstream version should be intentionally skipped without alerting.
-   - Raise `BumpError("reason")` for real failures.
-   - Update ebuild(s), regenerate thin `Manifest`, and apply `spec.retention` (`replace` / `keep-latest` / `keep-last-zfs-compatible`).
-2. Register the strategy name in `STRATEGIES` inside `.github/autobump/engine/plugins/__init__.py`.
-3. Add unit tests in `.github/autobump/tests/test_engine.py`.
-4. Keep the plugin 100% overlay-agnostic (read package-specific config from `ctx.spec` / `metadata/autobump.toml`).
+1. Prefer reusing an existing generic strategy (`pypi`, `github-release`, `go-vendor`, `rust-vendor`, `rust-crates`, `zig-vendor`) before adding a new plugin.
+2. When a new plugin is truly needed, add a function in `.github/autobump/engine/plugins/` implementing `Strategy = Callable[[BumpContext], str | None]`:
+   - Use `require_latest_ebuild(ctx)` and `commit_ebuild_bump(ctx, ...)` from `.github/autobump/engine/plugins/base.py` so ebuild writing, uniform `spec.retention` (`apply_retention`), and thin `Manifest` generation stay consistent across all strategies.
+   - Read upstream URLs/repos from `ctx.spec.detect` first (with module constants only as fallback defaults) so `metadata/autobump.toml` remains the single source of truth.
+   - Raise `BumpSkip("reason")` for benign skips and `BumpError("reason")` for actionable failures.
+3. Register the strategy as a `StrategyPlugin(...)` entry in `PLUGINS` inside `.github/autobump/engine/plugins/__init__.py` (`STRATEGIES` is derived automatically from `PLUGINS`):
+   - If the strategy needs custom local-version extraction, custom upstream detection, or retention-guard alerts, attach `local_version=`, `detect_type=` + `detect=`, or `guard_type=` + `check_alerts=` on its `StrategyPlugin` — **NEVER** hardcode plugin logic inside `engine/common.py` or `engine/detect.py`.
+4. Add unit tests in `.github/autobump/tests/test_engine.py`.
+5. Keep the plugin 100% overlay-agnostic (read all package/overlay settings from `ctx.cfg` / `ctx.spec`).
 
 ### 2.4 Local CLI Debugging & Dry Runs
 
@@ -108,14 +115,20 @@ All engine entrypoints live in `.github/autobump/main.py` (always run with `PYTH
 PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py config-info
 
 # Preview the exact bash script executed inside gentoo/stage3
-PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-build-script --pkg <cat>/<pn> [--live] [--python-target python3_15]
+PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-build-script \
+  --pkg <cat>/<pn> [--live] [--python-target python3_15] --out /tmp/build-test.sh
+PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-health-script --out /tmp/health.sh
 
 # Detect packages needing PYTHON_COMPAT bump or EOL cleanup
 PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py python-compat-detect [--only <cat>/<pn>]
 
-# List packages changed relative to base branch or tracked for weekly live health
+# List packages changed relative to base branch, supported arches, or weekly live targets
 PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py changed-packages --base origin/master
+PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py package-arches --pkg <cat>/<pn> [--live]
 PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py live-packages
+
+# Parse structured <!-- autobump-meta --> metadata from a GitHub Issue
+PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py parse-issue-meta --title "..." --body "..."
 ```
 
 ---
@@ -156,9 +169,10 @@ Field quick reference (only these top-level keys are allowed under `[packages."<
 - `policy`: `"auto-merge"` (default for verified packages) or `"pr-only"`.
 - `build`:
   - `mode`: `"emerge-full"` (build from source), `"emerge-bin"` (prebuilt binary/deb/tarball), `"kernel-sources"` (supports `use_sets` + `check_kconfig = true`), or `"dep-resolve"` (`emerge --pretend`, e.g. virtuals).
-  - `use` / `use_sets`, `test = true|false`, `extra_pkgs = [...]`, `env = {...}`.
+  - `use` / `use_sets`, `arches` (optional explicit override subset of `["x64", "arm64"]`; normally auto-detected from ebuild `KEYWORDS`), `test = true|false`, `extra_pkgs = [...]`, `env = {...}`.
 - `smoke_test_script`: Optional explicit path override if sharing a script; normally omitted because `.github/smoke/<category>/<pn>.sh` is auto-discovered.
 - `weekly_live_test`: `true` for packages that maintain a `9999` live ebuild.
+- `[health]` (top-level table): `probe_urls`, `probe_packages` (verify upstream/signer URLs weekly), and `untracked_packages` (explicit exemption list for packages intentionally excluded from CI tracking).
 
 ### `.github/smoke/` Convention
 - **ALL** package smoke tests MUST live in `.github/smoke/<category>/<pn>.sh` (auto-discovered by `schema.py` without extra TOML config). Inline `smoke_test` in `metadata/autobump.toml` is strictly forbidden.
@@ -205,12 +219,27 @@ Follow Gentoo's Devmanual and `pkgcheck` standards:
 
 ## 5. Automation Engine & CI Invariants
 
-Preserve these invariants when editing `.github/autobump/`, `.github/actions/`, or `.github/workflows/`:
+Preserve these invariants when editing `.github/autobump/`, `.github/actions/`, `.github/worker/`, or `.github/workflows/` (many are mechanically enforced by `test_engine.py`):
 
-1. **100% Overlay-Agnostic**: Zero hardcoded references to `locez`, `locez-overlay`, or specific package atoms inside `.github/autobump/engine/` or `.github/workflows/`. All overlay-specific config comes from `metadata/autobump.toml`.
-2. **Zero External Python Dependencies**: `.github/autobump/engine/` and its unit tests must run on Python 3.11+ standard library only.
-3. **Never commit `__pycache__/`**: Always run local Python commands with `PYTHONDONTWRITEBYTECODE=1`.
-4. **Portage `stage3` Build Invariants (`engine/builder.py` & `action.yml`)**:
+1. **Strict Lower-Triangular Architecture (Zero Reverse Coupling)**:
+   - **No plugin leakage into core**: `engine/common.py` and `engine/detect.py` MUST NEVER import concrete plugin modules or hardcode strategy names (e.g. `kernel-cachyos`, `wechat-head`). Register custom behavior via `StrategyPlugin` hooks in `engine/plugins/__init__.py`.
+   - **No build-arch coupling in detection**: `engine/detect.py` MUST NEVER inspect ebuild `KEYWORDS` or `build.arches`. Target architectures are resolved post-bump via `main.py package-arches` inside `_autobump-package.yml`.
+   - **Structured Issue state (no regex on titles)**: `engine/notify.py` embeds `<!-- autobump-meta: {...} -->` in every GitHub Issue body. Failure throttling (`detect.py`) and `/ai-fix` (`ai-repair.yml`) MUST read it via `parse_issue_meta` / `main.py parse-issue-meta`, never by `sed`/regex-scraping Issue titles.
+   - **No cross-workflow branch-prefix coupling**: `build-test.yml` skips bot-verified events uniformly via `github.actor != 'github-actions[bot]'`. NEVER add branch-prefix blacklists (`startsWith(head_ref, 'autobump/')`, etc.) so human edits to bot/AI PRs are always tested.
+2. **Thin Workflows, Thick Engine & Shared Composite Actions (Anti-Inverted-Triangle)**:
+   - **PR & merge delivery**: NEVER inline `git commit`/`push`/`gh pr create`/`gh pr merge` retry loops in `.github/workflows/*.yml`; ALWAYS call `main.py publish-pr` or `main.py merge-pr` (`engine/git_pr.py`).
+   - **Container & cache execution**: NEVER inline `docker run` + Portage tree/binpkg cache glue in `.github/workflows/*.yml`; ALWAYS call `./.github/actions/gentoo-build-test` (`mode: build-test` or `mode: health-check`). Keep shared Portage bootstrap logic in `engine/builder.py`'s `_render_portage_bootstrap()`.
+   - **AI repair loop**: NEVER duplicate `main.py ai-repair` -> `pkgcheck` -> `stage3` -> Draft PR steps in workflows; ALWAYS call `./.github/actions/ai-repair-flow`.
+   - **Per-package X64/ARM64 independence**: Keep per-package bump/verify/merge pipelines in `_autobump-package.yml` fanned out via matrix `uses:` from `autobump.yml`; NEVER re-introduce a global cross-package barrier blocking ARM64 verification.
+3. **Self-Hosted Runner Security Boundaries (Critical)**:
+   - Untrusted external fork PRs MUST NEVER execute on `self-hosted` runners (`pkgcheck.yml` and `build-test.yml` route fork PRs to GitHub-hosted runners).
+   - `build-deps.yml` executes untrusted contributor PR code and holds `DISTFILES_TOKEN`: it MUST stay on ephemeral `ubuntu-latest` for every job AND checkout `.github/autobump` / `.github/actions` from `upstream/<base_ref>`.
+4. **Overlay-Agnostic, Stdlib-Only & Worker Contract**:
+   - **100% Overlay-Agnostic**: Zero hardcoded references to `locez`, `locez-overlay`, or specific package atoms inside `.github/autobump/engine/` or `.github/workflows/`.
+   - **Zero External Python Dependencies**: `.github/autobump/engine/` and its unit tests must run on Python 3.11+ standard library only.
+   - **Never commit `__pycache__/`**: Always run local Python commands with `PYTHONDONTWRITEBYTECODE=1`.
+   - **Cloudflare Worker Signing Contract**: If you modify QQ/WPS upstream signing in `engine/plugins/{tencent,cn_apps}.py` or `.github/worker/worker.js`, keep `WPS_SECURITY_KEY` and `QQ_SIGN_API` identical across both and run both `unittest` and `node --test`.
+5. **Portage `stage3` Build Invariants (`engine/builder.py` & `action.yml`)**:
    - Switch `stage3` profile via `eselect profile set` to `build.profile` (`default/linux/amd64/23.0/desktop`) so GUI/Qt/GTK USE flags (`X`, `opengl`, etc.) resolve cleanly.
    - **Never pass `--binpkg-respect-use=y` explicitly**: Portage already enables it by default for `--usepkg`/`--getbinpkg`; passing it explicitly silently disables `--autounmask-use`.
    - Always pass `--autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y` with `CONFIG_PROTECT="-*"` in CI `make.conf`.
@@ -221,9 +250,9 @@ Preserve these invariants when editing `.github/autobump/`, `.github/actions/`, 
      - `--usepkg --getbinpkg --usepkg-exclude=<pkg> --buildpkg-exclude=<pkg> --binpkg-changed-deps=y`.
      - Daily Portage tree cache (`gentoo-tree-v1-YYYY-MM-DD`) and weekly CI binpkg cache (`gentoo-binpkgs-v1-YYYY-WVV-<py_tag>-*`), with host `sudo chown` + `if: always()` cache save so compiled dependencies survive retries.
    - In `--python-target` mode, probe single-target `dev-python/*` + `<pkg>` (`-* <target>`) first via `emerge --pretend` (avoids compiling heavy deps like `pyqt6`/`cython`/`lxml` twice) and automatically fall back to additive `*/* PYTHON_TARGETS: <target>` if unsolvable.
-5. **Notification & AI Repair Guardrails**:
+6. **Notification & AI Repair Guardrails**:
    - Missing optional secrets (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `AI_REPAIR_CMD`, `AI_REPAIR_API_KEY`) must no-op cleanly without failing CI.
-   - GitHub failure Issues are deduplicated per `(pkg, title)` under label `autobump-failed`, and auto-closed when the package passes and merges.
+   - GitHub failure Issues are deduplicated per `(pkg, title)` under label `autobump-failed`, embed `<!-- autobump-meta -->`, and auto-close when the package passes and merges.
    - **AI Repair MUST NEVER auto-merge**: `mode = "draft-pr"` only, strictly restricted to `<category>/<package>/` + `ai_repair.allowed_extra_paths` (`licenses/`), and must pass both `pkgcheck` and `stage3` build/smoke-test before opening a Draft PR.
 
 ---
@@ -233,17 +262,21 @@ Preserve these invariants when editing `.github/autobump/`, `.github/actions/`, 
 Run these checks before every commit / push:
 
 ```bash
-# 1. Automation engine unit tests (includes bash -n for all rendered build & smoke scripts)
+# 1. Automation engine & architecture guardrail unit tests (includes bash -n for all rendered & smoke scripts)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/autobump/tests -v
 
 # 2. Gentoo QA scan (must exit 0 with zero errors)
 pkgcheck scan --exit error
 ```
 
-If you modified any workflow or action YAML files, also validate YAML syntax:
+If you modified any workflow/action YAML or `.github/worker/` / signing code, also run:
 
 ```bash
+# 3. Validate workflow & action YAML syntax
 python3 -c "import glob, yaml; [yaml.safe_load(open(f)) for f in glob.glob('.github/workflows/*.yml') + glob.glob('.github/actions/*/action.yml')]"
+
+# 4. Cloudflare Worker signing tests (when touching .github/worker/ or QQ/WPS signing)
+node --test .github/worker/worker.test.mjs
 ```
 
 ### Commit Message Style

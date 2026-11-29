@@ -373,13 +373,33 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         self.assertEqual(len(kept2), 2)
 
     def test_plugin_ioc_and_shared_smoke_dependents(self) -> None:
-        # Ensure detect.py and common.py do not hardcode specific plugins
+        # Enforce Axiom 1 (lower-triangular core): common.py and detect.py must not couple to specific plugins/arches
         common_src = (AUTOBUMP_DIR / "engine" / "common.py").read_text(encoding="utf-8")
         detect_src = (AUTOBUMP_DIR / "engine" / "detect.py").read_text(encoding="utf-8")
-        self.assertNotIn("kernel-cachyos", common_src)
-        self.assertNotIn("plugins.kernel", detect_src)
-        self.assertNotIn("plugins.tencent", detect_src)
-        self.assertNotIn("detect_ebuild_arches", detect_src)
+        self.assertNotIn(
+            "kernel-cachyos",
+            common_src,
+            "ARCHITECTURE: Do not hardcode strategy names in engine/common.py; "
+            "attach a local_version hook on StrategyPlugin in engine/plugins/__init__.py instead.",
+        )
+        self.assertNotIn(
+            "plugins.kernel",
+            detect_src,
+            "ARCHITECTURE: engine/detect.py must not import concrete plugins; "
+            "register guard alerts via StrategyPlugin(guard_type=..., check_alerts=...) in engine/plugins/__init__.py.",
+        )
+        self.assertNotIn(
+            "plugins.tencent",
+            detect_src,
+            "ARCHITECTURE: engine/detect.py must not import concrete plugins; "
+            "register custom detectors via StrategyPlugin(detect_type=..., detect=...) in engine/plugins/__init__.py.",
+        )
+        self.assertNotIn(
+            "detect_ebuild_arches",
+            detect_src,
+            "ARCHITECTURE: engine/detect.py must not inspect ebuild arches/KEYWORDS; "
+            "resolve target arches post-bump via 'main.py package-arches' inside _autobump-package.yml.",
+        )
         self.assertIsNotNone(PLUGINS["kernel-cachyos"].local_version)
         self.assertEqual(PLUGINS["wechat"].detect_type, "wechat-head")
         self.assertEqual(PLUGINS["kernel-xanmod"].guard_type, "keep-last-zfs-compatible")
@@ -388,6 +408,60 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         deps = detect_shared_smoke_dependents(REPO_ROOT, {"proton-compat.sh"})
         self.assertIn("app-emulation/proton-ge-bin", deps)
         self.assertIn("app-emulation/dwproton-bin", deps)
+
+    def test_ci_architecture_guardrails(self) -> None:
+        """Guard thin-workflow, lower-triangular coupling, and runner security invariants with agent-guiding messages."""
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        for wf in sorted(workflows_dir.glob("*.yml")):
+            text = wf.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "gh pr merge",
+                text,
+                f"ARCHITECTURE ({wf.name}): Do not inline 'gh pr merge' in workflows; "
+                "call 'python3 .github/autobump/main.py publish-pr --auto-merge' or 'merge-pr' (engine/git_pr.py) instead.",
+            )
+            self.assertNotIn(
+                "docker run",
+                text,
+                f"ARCHITECTURE ({wf.name}): Do not inline 'docker run' in workflows; "
+                "use ./.github/actions/gentoo-build-test (mode: build-test | health-check) to share stage3 & cache logic.",
+            )
+            self.assertNotIn(
+                "main.py ai-repair",
+                text,
+                f"ARCHITECTURE ({wf.name}): Do not invoke 'main.py ai-repair' directly in workflows; "
+                "use ./.github/actions/ai-repair-flow so file guardrails, verification, and Draft-PR-only policy stay unified.",
+            )
+
+        build_test_yml = (workflows_dir / "build-test.yml").read_text(encoding="utf-8")
+        self.assertNotIn(
+            "startsWith(github.head_ref",
+            build_test_yml,
+            "ARCHITECTURE (build-test.yml): Do not couple build-test.yml to workflow branch prefixes; "
+            "keep the uniform github.actor != 'github-actions[bot]' skip rule so human edits on bot PRs still run CI.",
+        )
+
+        ai_repair_yml = (workflows_dir / "ai-repair.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "parse-issue-meta",
+            ai_repair_yml,
+            "ARCHITECTURE (ai-repair.yml): Parse structured <!-- autobump-meta --> via 'main.py parse-issue-meta' "
+            "instead of scraping GitHub Issue titles with sed/regex.",
+        )
+
+        build_deps_yml = (workflows_dir / "build-deps.yml").read_text(encoding="utf-8")
+        self.assertNotIn(
+            "self-hosted",
+            build_deps_yml,
+            "SECURITY (build-deps.yml): build-deps.yml executes untrusted contributor PR code with DISTFILES_TOKEN "
+            "and MUST remain on ephemeral 'ubuntu-latest' runners (never self-hosted).",
+        )
+        self.assertIn(
+            "-- .github/autobump",
+            build_deps_yml,
+            "SECURITY (build-deps.yml): Always checkout .github/autobump from the trusted upstream base branch "
+            "before executing resolve-deps with DISTFILES_TOKEN in scope.",
+        )
 
     def test_publish_pr_and_merge_pr_flow(self) -> None:
         from unittest.mock import patch
