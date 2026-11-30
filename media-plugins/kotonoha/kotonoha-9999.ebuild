@@ -5,7 +5,7 @@ EAPI=8
 
 DISTUTILS_USE_PEP517=scikit-build-core
 DISTUTILS_EXT=1
-PYTHON_COMPAT=( python3_{13..14} )
+PYTHON_COMPAT=( python3_{13..15} )
 # the lyrics cache is a sqlite3 database
 PYTHON_REQ_USE="sqlite"
 
