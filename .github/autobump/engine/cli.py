@@ -304,6 +304,7 @@ def _cmd_collect_context(cfg: AutomationConfig, args: argparse.Namespace) -> int
         log_files=log_map,
         issue_body=issue_body,
         issue_comments=issue_comments,
+        diff_base=args.diff_base,
         python_target=args.python_target,
         live=args.live,
     )
@@ -417,6 +418,7 @@ def _cmd_publish_pr(cfg: AutomationConfig, args: argparse.Namespace) -> int:
         include_extra_paths=args.include_extra_paths,
         draft=args.draft,
         auto_merge=args.auto_merge,
+        keep_pr_metadata=args.keep_pr_metadata,
         close_comment=args.close_comment,
         merge_notify_title=args.merge_notify_title,
         run_url=args.run_url,
@@ -514,6 +516,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--issue-body-file", default="", help="Optional GitHub Issue body markdown to extract summary/log excerpts")
     p.add_argument("--issue-comments-file", default="", help="Optional JSON array of GitHub Issue comments (filtered to trusted maintainers/bots)")
     p.add_argument("--base-context", default="", help="Optional existing FailureContext JSON to enrich with issue comments/params")
+    p.add_argument("--diff-base", default="", help="Optional git base ref (e.g. origin/master) for PR diff extraction")
     p.add_argument("--python-target", default="", help="Optional PYTHON_TARGETS impl (e.g. python3_15)")
     p.add_argument("--live", action="store_true", help="Failure occurred while building 9999 live ebuild")
     p.add_argument("--out", required=True)
@@ -594,6 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-extra-paths", action="store_true", help="Also stage ai_repair.allowed_extra_paths if present")
     p.add_argument("--draft", action="store_true")
     p.add_argument("--auto-merge", action="store_true")
+    p.add_argument("--keep-pr-metadata", action="store_true", help="Do not overwrite existing PR title/body when pushing updates")
     p.add_argument("--close-comment", default="", help="Optional issue close comment (supports {pr_num} placeholder)")
     p.add_argument("--merge-notify-title", default="")
     p.add_argument("--run-url", default="")

@@ -52,9 +52,13 @@ inputs:
     required: false
     default: "/tmp/ai-build-logs"
   issue-number:
-    description: "Optional GitHub Issue number to comment with Draft PR URL"
+    description: "Optional GitHub Issue or PR number to comment with Draft PR URL or AI decision"
     required: false
     default: ""
+  is-pr:
+    description: "True when iterating on an existing same-repo PR branch (keeps PR title/body intact)"
+    required: false
+    default: "false"
   force:
     description: "Bypass [ai_repair].enabled=false (true for manual /ai-fix, false for automatic CI failures)"
     required: false
@@ -294,17 +298,25 @@ runs:
         set -euo pipefail
         RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         printf '%s\n' "$PR_BODY" > "${{ runner.temp }}/ai-pr-body.md"
+        if [ "${{ inputs.is-pr }}" != "true" ]; then
+          META_LINE=$(PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys; sys.path.insert(0, ".github/autobump"); from engine.notify import format_issue_meta; print(format_issue_meta({"pkg": sys.argv[1], "python_target": sys.argv[2], "live": sys.argv[3] == "true"}))' "${{ inputs.package }}" "${{ inputs.python-target }}" "${{ inputs.live }}")
+          printf '\n%s\n' "$META_LINE" >> "${{ runner.temp }}/ai-pr-body.md"
+        fi
 
-        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py publish-pr \
-          --pkg "${{ inputs.package }}" \
-          --branch "${{ inputs.branch }}" \
-          --commit-message "${{ inputs.commit-message }}" \
-          --pr-title "${{ inputs.pr-title }}" \
-          --pr-body-file "${{ runner.temp }}/ai-pr-body.md" \
-          --include-extra-paths \
-          --draft \
-          --run-url "$RUN_URL" \
+        PUB_ARGS=(
+          publish-pr
+          --pkg "${{ inputs.package }}"
+          --branch "${{ inputs.branch }}"
+          --commit-message "${{ inputs.commit-message }}"
+          --pr-title "${{ inputs.pr-title }}"
+          --pr-body-file "${{ runner.temp }}/ai-pr-body.md"
+          --include-extra-paths
+          --draft
+          --run-url "$RUN_URL"
           --result-file "${{ runner.temp }}/ai-pr-result.json"
+        )
+        [ "${{ inputs.is-pr }}" = "true" ] && PUB_ARGS+=(--keep-pr-metadata)
+        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${PUB_ARGS[@]}"
 
         PR_URL=$(jq -r '.pr_url // empty' "${{ runner.temp }}/ai-pr-result.json")
         echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
@@ -316,7 +328,11 @@ runs:
           SUMMARY=$(jq -r '.ai_summary // ""' "${{ runner.temp }}/ai-result.json" 2>/dev/null || true)
           COMMENT_FILE="${{ runner.temp }}/ai-issue-comment.md"
           {
-            echo "🤖 AI repair passed clean \`pkgcheck\` + Gentoo \`stage3\` verification and opened Draft PR: ${PR_URL}"
+            if [ "${{ inputs.is-pr }}" = "true" ]; then
+              echo "🤖 AI repair updated this PR after passing clean \`pkgcheck\` + Gentoo \`stage3\` verification (${RUN_URL})."
+            else
+              echo "🤖 AI repair passed clean \`pkgcheck\` + Gentoo \`stage3\` verification and opened Draft PR: ${PR_URL}"
+            fi
             if [ -n "$SUMMARY" ]; then
               echo ""
               echo "<details>"

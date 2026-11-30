@@ -31,7 +31,6 @@ jobs:
     if: >
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issue_comment' &&
-       github.event.issue.pull_request == null &&
        contains(github.event.comment.body, '/ai-fix') &&
        (github.event.comment.author_association == 'OWNER' ||
         github.event.comment.author_association == 'MEMBER' ||
@@ -59,11 +58,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_BODY: ${{ github.event.issue.body }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          IS_PR_EVENT: ${{ github.event_name == 'issue_comment' && github.event.issue.pull_request != null }}
         run: |
           set -euo pipefail
           ORIG_RUN_ID=""
           PYTHON_TARGET=""
           IS_LIVE="false"
+          IS_PR="false"
+          TARGET_BRANCH=""
+          DIFF_BASE_ARGS=()
           ISSUE_BODY_ARGS=()
           ISSUE_COMMENTS_ARGS=()
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -74,11 +78,37 @@ jobs:
             PYTHON_TARGET="${{ inputs.python_target }}"
             IS_LIVE="${{ inputs.live }}"
           else
+            NUM="${{ github.event.issue.number }}"
             printf '%s' "$ISSUE_BODY" > "${{ runner.temp }}/issue-body.md"
             ISSUE_BODY_ARGS=(--issue-body-file "${{ runner.temp }}/issue-body.md")
-            if gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${{ github.event.issue.number }}/comments" > "${{ runner.temp }}/issue-comments.json" 2>/dev/null; then
+
+            if [ "$IS_PR_EVENT" = "true" ]; then
+              IS_PR="true"
+              gh pr view "$NUM" --json headRefName,baseRefName,isCrossRepository > "${{ runner.temp }}/pr-meta.json"
+              IS_CROSS=$(jq -r '.isCrossRepository' "${{ runner.temp }}/pr-meta.json")
+              if [ "$IS_CROSS" = "true" ]; then
+                echo "SECURITY: Refusing to run self-hosted /ai-fix on cross-repository fork PR #${NUM}." >&2
+                exit 1
+              fi
+              PR_HEAD_REF=$(jq -r '.headRefName' "${{ runner.temp }}/pr-meta.json")
+              PR_BASE_REF=$(jq -r '.baseRefName' "${{ runner.temp }}/pr-meta.json")
+              git fetch origin "$PR_HEAD_REF" "$PR_BASE_REF"
+              git checkout -B "$PR_HEAD_REF" "origin/$PR_HEAD_REF"
+              TARGET_BRANCH="$PR_HEAD_REF"
+              DIFF_BASE_ARGS=(--diff-base "origin/$PR_BASE_REF")
+
+              # Combine PR conversation comments, inline code review comments, and review summaries
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUM}/comments" > "${{ runner.temp }}/c1.json" 2>/dev/null || echo '[]' > "${{ runner.temp }}/c1.json"
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${NUM}/comments" > "${{ runner.temp }}/c2.json" 2>/dev/null || echo '[]' > "${{ runner.temp }}/c2.json"
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${NUM}/reviews" > "${{ runner.temp }}/c3.json" 2>/dev/null || echo '[]' > "${{ runner.temp }}/c3.json"
+              jq -s 'add' "${{ runner.temp }}/c1.json" "${{ runner.temp }}/c2.json" "${{ runner.temp }}/c3.json" > "${{ runner.temp }}/issue-comments.json"
               ISSUE_COMMENTS_ARGS=(--issue-comments-file "${{ runner.temp }}/issue-comments.json")
+            else
+              if gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUM}/comments" > "${{ runner.temp }}/issue-comments.json" 2>/dev/null; then
+                ISSUE_COMMENTS_ARGS=(--issue-comments-file "${{ runner.temp }}/issue-comments.json")
+              fi
             fi
+
             META=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py parse-issue-meta \
               --title "$ISSUE_TITLE" \
               --body-file "${{ runner.temp }}/issue-body.md")
@@ -88,15 +118,39 @@ jobs:
             ORIG_RUN_ID=$(echo "$META" | jq -r '.run_id // empty')
             PYTHON_TARGET=$(echo "$META" | jq -r '.python_target // empty')
             IS_LIVE=$(echo "$META" | jq -r '.live // "false"')
-            SUMMARY="Triggered via /ai-fix on issue #${{ github.event.issue.number }}: ${ISSUE_TITLE}"
+
+            # Allow explicit `/ai-fix <cat>/<pn>` override in the triggering comment
+            EXPLICIT_PKG=$(printf '%s' "$COMMENT_BODY" | sed -nE 's/.*\/ai-fix[[:space:]]+([a-z0-9_-]+\/[a-zA-Z0-9_+-]+).*/\1/p' | head -n1 || true)
+            [ -n "$EXPLICIT_PKG" ] && PKG="$EXPLICIT_PKG"
+
+            # On PRs without metadata in body/title, infer package from the PR's changed files
+            if [ -z "$PKG" ] && [ "$IS_PR" = "true" ]; then
+              CHANGED_JSON=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py changed-packages --base "origin/$PR_BASE_REF")
+              CHANGED_COUNT=$(echo "$CHANGED_JSON" | jq 'length')
+              if [ "$CHANGED_COUNT" -eq 1 ]; then
+                PKG=$(echo "$CHANGED_JSON" | jq -r '.[0].pkg')
+              elif [ "$CHANGED_COUNT" -gt 1 ]; then
+                echo "PR #${NUM} touches multiple packages; specify one with '/ai-fix <category>/<name> ...'" >&2
+                exit 1
+              fi
+            fi
+
+            if [ "$IS_PR" = "true" ]; then
+              SUMMARY="Follow-up /ai-fix review iteration on PR #${NUM}: ${ISSUE_TITLE}"
+            else
+              SUMMARY="Triggered via /ai-fix on issue #${NUM}: ${ISSUE_TITLE}"
+            fi
           fi
           if [ -z "$PKG" ]; then
-            echo "Could not determine package name from issue metadata or title" >&2
+            echo "Could not determine package name from issue/PR metadata, title, or changed files" >&2
             exit 1
           fi
           SLUG="${PKG//\//-}"
+          [ -z "$TARGET_BRANCH" ] && TARGET_BRANCH="ai-fix/${SLUG}"
           echo "pkg=$PKG" >> "$GITHUB_OUTPUT"
           echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
+          echo "branch=$TARGET_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "is_pr=$IS_PR" >> "$GITHUB_OUTPUT"
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
           echo "python_target=$PYTHON_TARGET" >> "$GITHUB_OUTPUT"
           echo "live=$IS_LIVE" >> "$GITHUB_OUTPUT"
@@ -116,12 +170,13 @@ jobs:
           CTX_ARGS=(
             collect-context
             --pkg "$PKG"
-            --stage "manual-ai-fix"
+            --stage "$([ "$IS_PR" = "true" ] && echo "pr-review-ai-fix" || echo "manual-ai-fix")"
             --local-ver "${LOCAL_VER:-unknown}"
             --target-ver "${TARGET:-latest}"
             --summary "$SUMMARY"
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             "${BASE_CTX_ARGS[@]}"
+            "${DIFF_BASE_ARGS[@]}"
             "${ISSUE_BODY_ARGS[@]}"
             "${ISSUE_COMMENTS_ARGS[@]}"
             --out "${{ runner.temp }}/failure-context.json"
@@ -135,7 +190,7 @@ jobs:
         with:
           package: ${{ steps.prep.outputs.pkg }}
           context-file: ${{ runner.temp }}/failure-context.json
-          branch: ai-fix/${{ steps.prep.outputs.slug }}
+          branch: ${{ steps.prep.outputs.branch }}
           commit-message: "${{ steps.prep.outputs.pkg }}: AI-assisted repair"
           pr-title: "[AI Draft] ${{ steps.prep.outputs.pkg }}: automated repair"
           pr-body: |
@@ -151,6 +206,7 @@ jobs:
           live: ${{ steps.prep.outputs.live }}
           log-dir: ${{ runner.temp }}/ai-build-logs
           issue-number: ${{ github.event_name == 'issue_comment' && github.event.issue.number || '' }}
+          is-pr: ${{ steps.prep.outputs.is_pr }}
           force: "true"
           strict: "true"
           merry-version: ${{ secrets.MERRY_VERSION }}

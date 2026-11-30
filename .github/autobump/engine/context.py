@@ -17,8 +17,8 @@ _TRUSTED_BOT_LOGINS: frozenset[str] = frozenset({"github-actions[bot]"})
 
 
 def format_trusted_issue_comments(raw_comments: list[dict[str, Any]], *, max_chars: int = 8000) -> str:
-    """Filter GitHub Issue comments to trusted maintainers/bots (anti-prompt-injection) and drop bare /ai-fix noise."""
-    blocks: list[str] = []
+    """Filter Issue/PR comments & inline review comments to trusted maintainers/bots and drop bare /ai-fix noise."""
+    entries: list[tuple[str, str]] = []
     for item in raw_comments:
         if not isinstance(item, dict):
             continue
@@ -30,12 +30,18 @@ def format_trusted_issue_comments(raw_comments: list[dict[str, Any]], *, max_cha
         body = str(item.get("body", "") or "").strip()
         if not body or body == "/ai-fix":
             continue
-        ts = str(item.get("created_at", "") or "").strip()
-        header = f"### @{login or 'maintainer'}" + (f" ({ts})" if ts else "")
-        blocks.append(f"{header}\n{body}")
-    if not blocks:
+        ts = str(item.get("created_at") or item.get("submitted_at") or "").strip()
+        loc = ""
+        path = str(item.get("path", "") or "").strip()
+        if path:
+            line = item.get("line") or item.get("original_line")
+            loc = f" on `{path}:{line}`" if line else f" on `{path}`"
+        header = f"### @{login or 'maintainer'}{loc}" + (f" ({ts})" if ts else "")
+        entries.append((ts, f"{header}\n{body}"))
+    if not entries:
         return ""
-    text = "\n\n".join(blocks)
+    entries.sort(key=lambda pair: pair[0])
+    text = "\n\n".join(block for _, block in entries)
     if len(text) > max_chars:
         text = "...(older comments truncated)\n\n" + text[-(max_chars - 32) :]
     return text
@@ -116,6 +122,7 @@ def collect_failure_context(
     log_files: dict[str, Path] | None = None,
     issue_body: str = "",
     issue_comments: str = "",
+    diff_base: str = "",
     python_target: str = "",
     live: bool = False,
     max_log_chars: int = 8000,
@@ -128,9 +135,10 @@ def collect_failure_context(
         ebuild_content = latest.read_text(encoding="utf-8", errors="replace")[:12000]
 
     git_diff = ""
+    diff_cmd = ["git", "diff", f"{diff_base}...HEAD", "--", pkg] if diff_base else ["git", "diff", "--", pkg]
     try:
         res = subprocess.run(
-            ["git", "diff", "--", pkg],
+            diff_cmd,
             cwd=str(repo_root),
             text=True,
             capture_output=True,

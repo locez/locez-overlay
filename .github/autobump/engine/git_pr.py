@@ -111,6 +111,7 @@ def publish_pr(
     include_extra_paths: bool = False,
     draft: bool = False,
     auto_merge: bool = False,
+    keep_pr_metadata: bool = False,
     close_comment: str = "",
     merge_notify_title: str = "",
     run_url: str = "",
@@ -150,7 +151,8 @@ def publish_pr(
             pr_url = str(items[0].get("url", ""))
 
     if pr_num:
-        run(["gh", "pr", "edit", pr_num, "--title", pr_title, "--body", pr_body], cwd=repo_root)
+        if not keep_pr_metadata:
+            run(["gh", "pr", "edit", pr_num, "--title", pr_title, "--body", pr_body], cwd=repo_root)
         if not pr_url:
             server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
             repo = os.environ.get("GITHUB_REPOSITORY") or cfg.overlay.repository

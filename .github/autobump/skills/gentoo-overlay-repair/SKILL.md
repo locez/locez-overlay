@@ -1,60 +1,101 @@
 ---
 name: gentoo-overlay-repair
-description: Fast triage, hard Gentoo packaging boundaries, early-stop rules, and Portage verification playbook for autonomous Gentoo overlay CI repairs.
+description: Systematic Gentoo overlay triage methodology, packaging-vs-upstream responsibility boundaries, and cheap-first verification workflow for autonomous CI repairs.
 ---
 
-# Gentoo Overlay Autonomous Repair Playbook
+# Gentoo Overlay Repair Methodology
 
-Use this playbook on every CI repair task to triage cheaply, respect Gentoo packaging boundaries, and either deliver a clean packaging fix or stop early with an actionable report for the maintainer.
+Approach every CI failure like a senior Gentoo maintainer: **diagnose from cheapest to most expensive**, classify **who owns the defect**, and either apply a clean packaging fix or stop early with an actionable decision report for the maintainer.
 
-## 1. Cheap Triage & Early-Stop First (Before Heavy Builds)
+Never jump straight into compiling a large dependency tree before walking Layers 0–3.
 
-Read the prompt context in this exact order **before** running `emerge`:
-1. **Failure Summary** & **Maintainer Issue Discussion & Hints** (authoritative human/bot context — read every comment carefully!).
-2. **Exact CI Build & Reproduction Parameters** (`atom`, `build_mode`, `USE`, `test`, `live`, `PYTHON_TARGET`, smoke test).
-3. **Current Ebuild** & **Logs** (if attached).
+---
 
-**Check cheaply before compiling heavy dependencies:**
-- If Maintainer Issue comments already state an **external blocker** (e.g. "Waiting for upstream `qasync` 0.28.0 to release a Python 3.15 fix") and **no newer maintainer comment explicitly asks for a workaround**:
-  - First verify cheaply (inspect `/overlay/<blocking-pkg>/`, `/var/db/repos/gentoo/<blocking-pkg>/`, `emerge --pretend --verbose <atom>`, or upstream version/metadata) whether the blocking condition is **still unchanged**.
-  - If the blocker is still unchanged and cannot be fixed inside your allowed writable paths: **STOP EARLY immediately** (do NOT spend 30-60 minutes compiling PyQt6/Qt/Rust/etc. just to re-confirm a known external blocker!). Write a clear report for the maintainer and exit cleanly with zero edits.
-- Run `emerge --pretend --verbose ...` before any real `emerge` to verify dependency solvability and confirm the requested `USE` / `PYTHON_TARGETS` (e.g. `python3_15`) are actually active on the target atom.
+## 1. Five-Layer Diagnostic Funnel (Cheapest -> Most Expensive)
 
-## 2. Hard Gentoo Packaging Boundaries (MUST OBEY)
+Walk top-down and stop at the **first layer** that explains the failure:
 
-Unless a **newer maintainer comment explicitly instructs you to override a rule**, stay strictly within clean Gentoo packaging fixes:
+### Layer 0 — Existing Context & Maintainer Decisions (0s)
+- Read the prompt in order: **Failure Summary** -> **Maintainer Issue Discussion & Hints** -> **Exact CI Build & Reproduction Parameters** -> **Current Ebuild** -> **Logs**.
+- Maintainer comments are authoritative. If a maintainer already identified an external blocker and no newer comment requests a workaround, verify cheaply via Layers 1–3 whether that blocker still holds; if unchanged, **stop early immediately** without running a full build.
 
-### Allowed Fixes (Packaging Layer)
-- Ebuild metadata & dependencies (`DEPEND`, `RDEPEND`, `BDEPEND`, `PDEPEND`, sub-slots `:=`, `IUSE`, `REQUIRED_USE`, `PYTHON_COMPAT`).
-- Build/install/test environment plumbing (`src_configure`, `src_compile`, `src_install`, `python_test`, e.g. `QT_QPA_PLATFORM=offscreen`, `EPYTEST_PLUGINS`, `DISTUTILS_ARGS`, `mycmakeargs`, `emesonargs`).
-- Updating `SRC_URI`, thin `Manifest` (`DIST` entries with `BLAKE2B` + `SHA512`), `metadata.xml`, or custom `licenses/`.
-- Small, clean, well-scoped upstream backport patches in `files/` **only for fixed-version release ebuilds** (e.g. cherry-picking an upstream build fix for a new compiler/Python/library version).
+### Layer 1 — Metadata, Fetch & QA Layer (seconds, zero compilation)
+- **Failure signs**: `pkgcheck` errors (`NonsolvableDeps*`, `UnknownLicense`, `InvalidSlot`, `PythonCompat*`, `BadFilename`), `SRC_URI` 404 / checksum mismatch, `Manifest` drift.
+- **Cheap checks**:
+  - Inspect `<cat>/<pn>/*.ebuild`, `metadata.xml`, `Manifest`, and `licenses/`.
+  - Run `pkgcheck scan --exit error <cat>/<pn>` if available.
+  - Probe upstream URLs lightly (`curl -sI`) or inspect Gentoo tree metadata directly under `/var/db/repos/gentoo/<dep>/` (slots, `IUSE`, `KEYWORDS`, `PYTHON_COMPAT`).
+- **Decision**:
+  - Fixable metadata/QA/license/Manifest/URI rename error -> **fix directly**.
+  - Upstream removed the release/distfile or Gentoo main tree does not yet support the requested `PYTHON_COMPAT`/arch -> **stop early & report** with exact file/version evidence.
 
-### Forbidden Hacks (STOP & Escalate to Maintainer Instead!)
-1. **NO cross-package monkey-patches**: Never patch package A to monkey-patch a runtime bug inside dependency B (e.g. patching `app-misc/bilihud` to monkey-patch `qasync.QEventLoop`). If B is in this overlay, tell the maintainer to fix B directly (e.g. run `/ai-fix` on `dev-python/qasync`); if B is upstream/main-tree, report it as an external blocker.
-2. **NO invasive source patches on `9999` live ebuilds**: `9999` tracks upstream HEAD and shifts constantly; do not add custom feature/workaround `files/*.patch` onto `9999` ebuilds unless the maintainer explicitly asks for one.
-3. **NO test-gutting to force green**: Never delete, comment out, or skip failing tests (`-k "not ..."` / `EPYTEST_DESELECT`) just to make `emerge` pass — unless the maintainer explicitly approves skipping that test in an Issue comment, or the test fails purely due to missing headless CI plumbing (like `QT_QPA_PLATFORM=offscreen` or a missing `test? ( ... )` BDEPEND).
-4. **NO out-of-scope edits**: Never attempt to edit `.github/` or other packages outside your allowed writable paths.
+### Layer 2 — Dependency Graph & USE Resolution Layer (seconds, zero compilation)
+- **Failure signs**: unsolvable dependencies, slot conflicts, missing USE flag on a dependency, circular deps, unsatisfied `PYTHON_TARGETS`.
+- **Cheap checks**:
+  - Run `emerge --pretend --verbose ... <atom>` and inspect `/etc/portage/package.use/*` and `/etc/portage/profile/use.stable.mask`.
+  - Confirm the target atom actually has the requested `USE` and `PYTHON_TARGETS` active before building anything.
+  - Read the blocking dependency's ebuild directly in `/var/db/repos/gentoo/<cat>/<dep>/` or `/overlay/<cat>/<dep>/` to check its real `IUSE`, `SLOT`, `PYTHON_COMPAT`, and version.
+- **Decision**:
+  - Wrong/missing `*DEPEND`, USE requirement, sub-slot `:=`, or `[${PYTHON_USEDEP}]` in **this** ebuild -> **fix this ebuild** and re-verify with `emerge --pretend`.
+  - Upstream now requires a **brand-new dependency package** absent from both `gentoo` and this overlay -> **stop early & report** (cannot create new packages outside `<cat>/<pn>/`; name the missing atom and upstream).
+  - Dependency exists in `gentoo` or another overlay package, but lacks the required version / USE / `PYTHON_TARGET` -> **stop early & report** the exact blocking atom & version (if it lives in this overlay, recommend fixing that package first).
 
-## 3. Four Outcomes & Clean Exit Criteria
+### Layer 3 — Upstream Build-System & Packaging Contract Layer (seconds, unpack/inspect BEFORE compiling)
+- **Failure signs**: `unpack`, `prepare`, `configure`, `compile`, or `install` fails after a version bump or upstream drift on a `9999` live ebuild.
+- **Cheap checks (do NOT compile 200 dependencies first!)**:
+  - Unpack the source (`ebuild /overlay/<cat>/<pn>/<pf>.ebuild clean unpack`) or inspect upstream build declarations directly, then diff them against the ebuild:
+    - **Python**: `pyproject.toml` (PEP517 backend changes e.g. `uv_build`/`hatchling`/`scikit-build-core`, new runtime/test deps, `requires-python`, pytest plugins).
+    - **C/C++**: `CMakeLists.txt` / `meson.build` (renamed options, new system library/header deps, install layout or soname changes).
+    - **Go / Rust / Zig**: `go.mod`, `Cargo.toml`/`Cargo.lock`, `build.zig.zon`, `.gitmodules`, minimum toolchain versions (`go`, `RUST_MIN_VER`, `ZIG_SLOT`). Note: offline `${P}-deps.tar.xz` tarballs are hosted in `distfiles_repo` and cannot be uploaded from inside this container — if the tarball is missing or stale, stop and tell the maintainer to regenerate it via `/build-deps` or `main.py build-deps --upload`.
+    - **Prebuilt binaries (`*-bin`, `.deb`, AppImage)**: unpack archive and inspect file paths, `.desktop`/icon locations, wrapper paths, and `ldd` / dynamic library deps (`RDEPEND`, `QA_PREBUILT`).
+    - **Kernel sources (`sys-kernel/*`)**: inspect failed patch hunks against the new kernel version, Kconfig changes, and respect the ZFS retention guard (`keep-last-zfs-compatible`).
+    - **Carried `files/` patches**: check whether an existing patch was already merged upstream or only needs a clean hunk refresh.
+- **Decision**:
+  - Upstream changed build backend, flags, install paths, minimum toolchain, or added deps already present in Gentoo -> **packaging adaptation: fix the ebuild**.
+  - Upstream requires a toolchain/library version not yet in Gentoo, or needs an out-of-container `*-deps.tar.xz` rebuild -> **stop early & report** the exact requirement.
 
-Classify the task into one of four outcomes and act decisively:
+### Layer 4 — Compilation, Runtime & Test Layer (`src_compile`, `src_test`, smoke test)
+- Only enter heavy compilation after Layers 1–3 are clean and `emerge --pretend` confirms the exact CI `USE` and `PYTHON_TARGETS`.
+- When `src_compile`, `src_test`, or `.github/smoke/<cat>/<pn>.sh` fails, read the exact error/traceback and classify root cause ownership using Section 2 before writing any patch.
 
-- **A. Clean Packaging Fix (`patched`)**: Fix inside allowed writable paths -> verify with `emerge` + tests (if `test=true`) + smoke test + `pkgcheck` (if installed) -> leave files cleanly on disk (never run `git commit`/`git push`).
-- **B. Already Fixed / Cannot Reproduce (`no_changes`)**: Exact CI `emerge` + `test` + smoke test (with exact `USE` / `PYTHON_TARGET` / `EPYTHON`) pass cleanly with zero edits -> **STOP immediately**, leave workspace untouched, and report that the issue can be closed.
-- **C. External Blocker or Out-of-Boundary Hack Required (`no_changes`)**: Root cause lives in another package/upstream, or fixing it inside `<cat>/<pn>/` would violate Section 2 -> revert any experimental edits, **STOP promptly**, explain the exact blocker, and list concrete options so the maintainer can reply with `/ai-fix <decision>` if they want an override.
-- **D. Read-Only CI / Infra Bug (`no_changes`)**: Note the CI/container issue clearly in your final report without editing read-only paths.
+---
 
-## 4. Portage & Iteration Speed Tips
+## 2. Responsibility & Packaging Boundaries
 
-- **Inspect `PYTHON_TARGETS` first** when `PYTHON_TARGET` is set (`/etc/portage/package.use/00-python-target`, `10-target`, `/etc/portage/profile/use.stable.mask`) and verify `emerge --pretend --verbose <atom>` shows the target `python3_XX` enabled.
-- **Iterate fast with `ebuild` phases**: Once dependencies are installed via `emerge`, test edits with `ebuild /overlay/<cat>/<pn>/<pf>.ebuild clean unpack prepare configure compile test` before doing a final `emerge` + smoke test.
-- **Avoid `sleep` polling loops**: Prefer foreground commands with generous timeouts rather than backgrounding and calling `sleep`.
-- **Smoke test with `EPYTHON`**: When `PYTHON_TARGET` is set, run `EPYTHON=python3.XX bash /overlay/.github/smoke/<cat>/<pn>.sh`.
+### Belongs to the Packaging Layer (Fix Here)
+- Ebuild metadata & deps: `BDEPEND`, `DEPEND`, `RDEPEND`, `PDEPEND`, sub-slots `:=`, `IUSE`, `REQUIRED_USE`, `PYTHON_COMPAT`, `KEYWORDS`, `LICENSE`, `metadata.xml`, `licenses/`.
+- Build/install/test plumbing: `DISTUTILS_USE_PEP517`, `DISTUTILS_ARGS`, `mycmakeargs`, `emesonargs`, `src_install` layout/wrappers/symlinks/icons, headless CI test setup (`QT_QPA_PLATFORM=offscreen`, `virtx`, `xdg_environment_reset`), missing `test? ( ... )` `BDEPEND` or `EPYTEST_PLUGINS`, isolating network-only tests when sandboxed.
+- `SRC_URI` and thin `Manifest` (`DIST` entries with `BLAKE2B` + `SHA512` only).
+- Minimal, clean upstream backport patches in `files/` **for fixed-version release ebuilds** (prefer linking an upstream commit/PR for compiler/runtime compatibility fixes).
 
-## 5. Final Report Format (Posted Directly to the GitHub Issue)
+### Outside the Packaging Layer (Stop & Escalate to Maintainer)
+Unless a **newer maintainer comment explicitly instructs an override**, do **NOT**:
+1. **Work around another package's bug inside this package**: Never monkey-patch or inject compatibility shims into package A to mask a runtime/API defect in dependency library B. Report dependency B (version + traceback); if B is in this overlay, recommend repairing B directly.
+2. **Carry invasive source/feature patches on `9999` live ebuilds**: `9999` tracks upstream HEAD and drifts continuously; report upstream code bugs instead of forking application logic in `files/`.
+3. **Fabricate green tests by disabling/deleting failing tests**: Never deselect or delete failing tests just to make CI pass (unless explicitly approved by the maintainer, or the test fails strictly because of headless/offline Gentoo sandbox restrictions).
+4. **Modify read-only / out-of-scope paths**: `.github/` and other packages are read-only by design; note CI/infra bugs concisely in your report without attempting out-of-scope edits.
 
-Your **final message** after all tool calls will be posted directly onto the GitHub Issue for the maintainer to review and decide next steps. Keep it concise, factual, and structured:
-- **Outcome**: `Patched` / `No changes (external blocker)` / `No changes (already passes)` / `No changes (needs maintainer decision)`
-- **Diagnosis**: Concise root cause with key evidence (package versions, exact error, or verification result).
-- **Action / Options**: What was changed & verified (if patched), OR clear options for the maintainer (e.g. wait for upstream, fix `<other/pkg>`, or reply `/ai-fix <explicit instruction>` to override).
+### Already Passing / Non-Reproducible
+- If the exact CI reproduction (`emerge` + `test` + smoke test with exact `USE` / `PYTHON_TARGET` / `EPYTHON`) passes cleanly with zero edits, **stop immediately** and report that the issue is already resolved upstream and ready to close.
+
+### Explicit Maintainer Override
+- If a maintainer explicitly specifies a temporary workaround in a newer Issue comment (e.g. `/ai-fix <explicit directive>`), follow that directive while staying strictly within allowed writable paths.
+
+---
+
+## 3. Execution & Iteration Discipline
+
+- **Inspect before compiling**: Use `grep` on `/var/db/repos/gentoo/` and `/overlay/`, `emerge --pretend`, and `ebuild ... unpack` to answer questions in seconds instead of waiting on full builds.
+- **Iterate fast once deps are installed**: Test ebuild/patch edits with `ebuild /overlay/<cat>/<pn>/<pf>.ebuild clean unpack prepare configure compile test`; only run full `emerge` + smoke test for final verification.
+- **Avoid `sleep` polling loops**: Run `emerge` / `ebuild` directly in the foreground with a generous command timeout instead of backgrounding and calling `sleep` repeatedly.
+- **Exact smoke test invocation**: When `PYTHON_TARGET` is set, run `EPYTHON=python3.XX bash /overlay/.github/smoke/<cat>/<pn>.sh`.
+- **Clean workspace hygiene**: Unquoted `EAPI=8`, valid GLEP 76 copyright header, zero stray non-Portage files inside `<cat>/<pn>/`, never run `git commit` or `git push`.
+
+---
+
+## 4. Final Report Format (Posted Directly to the GitHub Issue)
+
+Your final message after all tool calls is posted directly back to the GitHub Issue so the maintainer can decide next steps. Keep it concise, evidence-based, and structured:
+- **Outcome**: `Patched` / `No changes (external blocker)` / `No changes (missing dependency package)` / `No changes (upstream defect)` / `No changes (already passes)`
+- **Layer & Root Cause**: Which layer (L1–L4) failed, exact evidence (package versions, `emerge --pretend` / traceback / upstream build file finding).
+- **Action / Maintainer Options**: Summary of changes & verification commands (if patched), OR concrete options for the maintainer (e.g. wait for upstream, fix `<other/pkg>`, add missing package, close issue, or reply `/ai-fix <explicit instruction>` to override).
