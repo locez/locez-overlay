@@ -94,8 +94,10 @@ def _render_target_portage_setup(
                 f"echo {shlex.quote(f'-python_targets_{python_target}')} >> /etc/portage/profile/use.stable.mask",
                 'echo "dev-lang/python ~${GENTOO_ARCH}" >> /etc/portage/package.accept_keywords/overlay',
                 "# Prefer single-target mode for dev-python/* + target pkg so heavy deps (pyqt6/cython/lxml)",
-                "# compile once instead of twice; auto-fallback to additive mode if dep resolution fails.",
+                "# compile once instead of twice; additively enable target globally so non-dev-python/*",
+                "# Python bindings (e.g. app-arch/brotli[python]) also expose it without breaking stage3 tools.",
                 "cat > /etc/portage/package.use/00-python-target <<'PYTARGET'",
+                f"*/* PYTHON_TARGETS: {python_target}",
                 f"dev-python/* PYTHON_TARGETS: -* {python_target}",
                 f"{pkg} PYTHON_TARGETS: -* {python_target}",
                 "PYTARGET",
@@ -104,7 +106,10 @@ def _render_target_portage_setup(
                 "else",
                 f"  echo 'Single-target {python_target} probe failed; falling back to additive PYTHON_TARGETS'",
                 "  rm -f /etc/portage/package.use/zz-autounmask",
-                f"  echo {shlex.quote(f'*/* PYTHON_TARGETS: {python_target}')} > /etc/portage/package.use/00-python-target",
+                "  cat > /etc/portage/package.use/00-python-target <<'PYTARGET'",
+                f"*/* PYTHON_TARGETS: {python_target}",
+                f"{pkg} PYTHON_TARGETS: -* {python_target}",
+                "PYTARGET",
                 "fi",
             ]
     elif mode == "kernel-sources":
@@ -446,6 +451,7 @@ def render_repair_container_entrypoint(
             ),
         )
         lines += [
+            "chown -R portage:portage /var/cache/distfiles",
             "NPROC=$(nproc)",
             'echo "MAKEOPTS=\\"-j${NPROC}\\"" >> /etc/portage/make.conf',
             f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
@@ -471,6 +477,10 @@ def render_repair_container_entrypoint(
             )
 
     lines += [
+        f"if [ -d {shlex.quote(overlay_mount + '/.github/autobump/skills')} ]; then",
+        "  mkdir -p /root/.config/merry",
+        f"  ln -sfn {shlex.quote(overlay_mount + '/.github/autobump/skills')} /root/.config/merry/skills",
+        "fi",
         f"cd {shlex.quote(overlay_mount)}",
         f"exec {shlex.quote(merry_bin_mount)} --sandbox off --trust-workspace yes --always-approve run --no-preferences - < {shlex.quote(prompt_mount)}",
     ]

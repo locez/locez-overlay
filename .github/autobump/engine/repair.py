@@ -249,6 +249,8 @@ def render_repair_prompt(
     sections = [
         f"# Unattended Autonomous Repair Task: `{ctx.pkg}`",
         "",
+        "Use the `$gentoo-overlay-repair` skill (`/overlay/.github/autobump/skills/gentoo-overlay-repair/SKILL.md`) for fast triage, decision rules (fix vs already-passing vs external blocker), and Portage verification practices.",
+        "",
         "## Execution Mode (CRITICAL)",
         "- **This is a fully unattended, non-interactive CI job.** There is NO human operator to answer questions, approve plans, or run follow-up commands.",
         "- **Do NOT ask questions, do NOT stop after proposing a plan, and do NOT exit early before closing the full fix-and-verify loop.**",

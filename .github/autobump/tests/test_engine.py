@@ -445,12 +445,22 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
                 )
                 self.assertIn("/usr/local/bin/merry --sandbox off --trust-workspace yes --always-approve run --no-preferences -", script)
                 if not hot:
+                    self.assertIn("chown -R portage:portage /var/cache/distfiles", script)
                     self.assertIn("app-misc/bilihud run-tests.conf", script)
                     self.assertIn("python_targets_python3_15", script)
                     self.assertIn("00-python-target", script)
+                    self.assertIn("*/* PYTHON_TARGETS: python3_15", script)
+                    self.assertIn("dev-python/* PYTHON_TARGETS: -* python3_15", script)
+                self.assertIn("/root/.config/merry/skills", script)
                 sp = root / f"entry-{hot}.sh"
                 sp.write_text(script, encoding="utf-8")
                 subprocess.run(["bash", "-n", str(sp)], check=True)
+
+            skill_md = REPO_ROOT / ".github" / "autobump" / "skills" / "gentoo-overlay-repair" / "SKILL.md"
+            self.assertTrue(skill_md.is_file())
+            skill_text = skill_md.read_text(encoding="utf-8")
+            self.assertIn("name: gentoo-overlay-repair", skill_text)
+            self.assertIn("description:", skill_text)
 
             # 4b. Secret & base-URL host redaction must scrub credentials without mangling unrelated words
             redactions = build_redaction_values(
@@ -490,6 +500,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             self.assertEqual(res["status"], "disabled")
             prompt_text = render_repair_prompt(ctx, cfg, hot_scene=True)
             self.assertIn("app-misc/bilihud", prompt_text)
+            self.assertIn("$gentoo-overlay-repair", prompt_text)
             self.assertIn("fully unattended, non-interactive CI job", prompt_text)
             self.assertIn("do NOT exit early before closing the full fix-and-verify loop", prompt_text)
             self.assertIn("/overlay/.github/smoke/app-misc/bilihud.sh", prompt_text)
