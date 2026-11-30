@@ -42,6 +42,12 @@ BDEPEND="
 	test? ( dev-python/pyqt6[testlib,${PYTHON_USEDEP}] )
 "
 
+# Upstream qasync 0.28.0 has no Python 3.15 release yet (latest release, Aug 2025);
+# drop this patch once qasync accepts the asyncio 'context' kwarg in its fd hooks.
+PATCHES=(
+	"${FILESDIR}/bilihud-9999-qasync-python315-context.patch"
+)
+
 EPYTEST_PLUGINS=()
 distutils_enable_tests pytest
 

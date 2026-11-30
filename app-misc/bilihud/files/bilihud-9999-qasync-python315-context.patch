@@ -1,0 +1,88 @@
+diff -ruN a/src/bilihud/main.py b/src/bilihud/main.py
+--- a/src/bilihud/main.py	2026-11-28 08:09:27.000000000 -0000
++++ b/src/bilihud/main.py	2026-11-30 03:57:07.737575918 -0000
+@@ -23,6 +23,7 @@
+ from .app.application_controller import ApplicationController
+ from .app.lifecycle import TaskSupervisor
+ from .app.services import ApplicationServices, create_default_services
++from .platform.qasync_compat import install_qasync_compat
+ from .platform.qt_tls import configure_qt_tls
+ from .ui.hud.window import DanmakuWidget
+ 
+@@ -151,10 +152,12 @@
+ 
+ 
+ def create_qt_application(argv: list[str]) -> QApplication:
+-    """Create the process-owned Qt application with TLS ready before any UI work."""
++    """Create the process-owned Qt application with TLS and asyncio ready for the UI."""
+     app = QApplication(argv)
+     app.setApplicationName("bilihud")
+     configure_qt_tls()
++    # qasync 0.28.0 must know about asyncio contexts before any QEventLoop exists.
++    install_qasync_compat()
+     return app
+ 
+ 
+diff -ruN a/src/bilihud/platform/qasync_compat.py b/src/bilihud/platform/qasync_compat.py
+--- a/src/bilihud/platform/qasync_compat.py	1970-01-01 00:00:00.000000000 -0000
++++ b/src/bilihud/platform/qasync_compat.py	2026-11-30 03:57:07.710906037 -0000
+@@ -0,0 +1,59 @@
++"""Keep qasync's Qt event loop compatible with Python 3.15 asyncio contexts."""
++
++from __future__ import annotations
++
++import functools
++import inspect
++from collections.abc import Callable
++from contextvars import Context
++from typing import Any
++
++import qasync
++
++NOTIFIER_REGISTRATIONS = ("_add_reader", "_add_writer")
++CONTEXT_COMPATIBILITY = "bilihud_accepts_asyncio_context"
++
++
++def _accepts_context(registration: object) -> bool:
++    """Report whether one event loop hook already understands the ``context`` keyword."""
++    if getattr(registration, CONTEXT_COMPATIBILITY, False):
++        return True
++    try:
++        parameters = inspect.signature(registration).parameters
++    except (TypeError, ValueError):
++        return False
++    return any(
++        parameter.name == "context" or parameter.kind is inspect.Parameter.VAR_KEYWORD
++        for parameter in parameters.values()
++    )
++
++
++def _forward_context(registration: Callable[..., Any]) -> Callable[..., Any]:
++    """Wrap one hook so the received context reaches the readiness callback."""
++
++    @functools.wraps(registration)
++    def register(
++        self: object, fd: object, callback: Callable[..., Any], *args: Any, context: Context | None = None
++    ) -> Any:
++        # Mirrors asyncio.events.Handle._run: the callback runs inside its context.
++        notifier = callback if context is None else functools.partial(context.run, callback)
++        return registration(self, fd, notifier, *args)
++
++    setattr(register, CONTEXT_COMPATIBILITY, True)
++    return register
++
++
++def install_qasync_compat() -> None:
++    """Teach the event loop exposed by qasync to accept asyncio contexts.
++
++    Python 3.15 registers socket readiness as
++    ``loop._add_reader(fd, callback, *args, context=...)`` while qasync 0.28.0 declares
++    those hooks without a ``context`` keyword. Every Qt-backed socket then raises
++    ``TypeError`` inside the loop, so the awaiting request hangs until its timeout
++    instead of reporting a network error. Hooks that already accept the keyword are
++    left untouched, so this stops applying once qasync supports Python 3.15 itself.
++    """
++    for name in NOTIFIER_REGISTRATIONS:
++        registration = getattr(qasync.QEventLoop, name, None)
++        if registration is not None and not _accepts_context(registration):
++            setattr(qasync.QEventLoop, name, _forward_context(registration))
