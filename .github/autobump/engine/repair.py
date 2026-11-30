@@ -66,6 +66,10 @@ _HOST_BASE_ENV_KEYS: tuple[str, ...] = (
 
 _GIT_EXTRAHEADER_LINE_RE = re.compile(r"^\s*extraheader\s*=.*$", re.I | re.M)
 _AUTH_HEADER_RE = re.compile(r"(?i)\b(Bearer\s+|x-api-key\s*:\s*|api[-_]?key\s*[=:]\s*)([^\s\"',;]+)")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_TOOL_OR_BOOTSTRAP_LINE_RE = re.compile(
+    r"^(?:tool:|tool failed:|model retry\b|>>> | \* |Performing Global Updates|Using single-target |Single-target .* falling back)"
+)
 _REDACT_VALUE_KEYS: tuple[str, ...] = (
     "MERRY_API_KEY",
     "AI_REPAIR_API_KEY",
@@ -115,6 +119,24 @@ def redact_sensitive_text(text: str, secret_values: Sequence[str]) -> str:
         if secret and secret in out:
             out = out.replace(secret, _REDACTED)
     return _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", out)
+
+
+def extract_merry_final_summary(output_text: str, *, max_chars: int = 3500) -> str:
+    """Extract Merry's final assistant message (lines after the last tool/bootstrap progress line)."""
+    if not output_text:
+        return ""
+    clean = _ANSI_ESCAPE_RE.sub("", output_text)
+    lines = clean.splitlines()
+    last_marker = -1
+    for idx, line in enumerate(lines):
+        if _TOOL_OR_BOOTSTRAP_LINE_RE.match(line.strip()):
+            last_marker = idx
+    tail = "\n".join(lines[last_marker + 1 :]).strip()
+    if not tail:
+        return ""
+    if len(tail) > max_chars:
+        tail = tail[: max_chars - 20].rstrip() + "\n...(truncated)"
+    return tail
 
 
 def changed_files_in_repo(repo_root: Path) -> list[str]:
@@ -688,6 +710,8 @@ def run_ai_repair(
         )
 
     trace_meta = {"trace_file": str(trace_file)} if trace_file else {}
+    ai_summary = extract_merry_final_summary(outcome.stdout or "")
+    summary_meta = {"ai_summary": ai_summary} if ai_summary else {}
     if outcome.returncode != 0:
         detail = (outcome.stderr or outcome.stdout or "").strip()[-2000:]
         return {
@@ -695,6 +719,7 @@ def run_ai_repair(
             "pkg": ctx.pkg,
             "changed_files": changed,
             **trace_meta,
+            **summary_meta,
             "message": f"AI repair exited with {outcome.returncode}:\n{detail}",
         }
 
@@ -704,6 +729,7 @@ def run_ai_repair(
             "pkg": ctx.pkg,
             "changed_files": [],
             **trace_meta,
+            **summary_meta,
             "message": "AI repair completed without making file changes.",
         }
 
@@ -712,5 +738,6 @@ def run_ai_repair(
         "pkg": ctx.pkg,
         "changed_files": changed,
         **trace_meta,
+        **summary_meta,
         "message": (outcome.stdout or "").strip()[-2000:] or f"AI repair modified {len(changed)} file(s).",
     }

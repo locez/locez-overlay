@@ -313,7 +313,21 @@ runs:
         fi
 
         if [ -n "${{ inputs.issue-number }}" ]; then
-          gh issue comment "${{ inputs.issue-number }}" --body "🤖 AI repair passed clean pkgcheck + Gentoo stage3 verification and opened Draft PR: ${PR_URL}"
+          SUMMARY=$(jq -r '.ai_summary // ""' "${{ runner.temp }}/ai-result.json" 2>/dev/null || true)
+          COMMENT_FILE="${{ runner.temp }}/ai-issue-comment.md"
+          {
+            echo "🤖 AI repair passed clean \`pkgcheck\` + Gentoo \`stage3\` verification and opened Draft PR: ${PR_URL}"
+            if [ -n "$SUMMARY" ]; then
+              echo ""
+              echo "<details>"
+              echo "<summary>AI Repair Report</summary>"
+              echo ""
+              printf '%s\n' "$SUMMARY"
+              echo ""
+              echo "</details>"
+            fi
+          } > "$COMMENT_FILE"
+          gh issue comment "${{ inputs.issue-number }}" --body-file "$COMMENT_FILE"
         fi
 
         PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py notify \
@@ -322,6 +336,41 @@ runs:
           --title "${{ inputs.notify-title }}" \
           --pr-url "$PR_URL" \
           --run-url "$RUN_URL"
+
+    - name: Comment AI decision / diagnosis back to Issue when no PR was opened
+      if: always() && inputs.issue-number != '' && steps.gate.outputs.should_run == 'true' && steps.draft_pr.outputs.pr_url == ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        STATUS="${{ steps.ai_run.outputs.status }}"
+        SUMMARY=$(jq -r '.ai_summary // ""' "${{ runner.temp }}/ai-result.json" 2>/dev/null || true)
+        MSG=$(jq -r '.message // ""' "${{ runner.temp }}/ai-result.json" 2>/dev/null || true)
+        COMMENT_FILE="${{ runner.temp }}/ai-decision-comment.md"
+        {
+          if [ "$STATUS" = "no_changes" ]; then
+            echo "🤖 **AI Repair Decision: No Changes Applied**"
+          elif [ "$STATUS" = "patched" ]; then
+            echo "⚠️ **AI Repair Patch Failed Clean Verification** (\`pkgcheck=${{ steps.ai_pkgcheck.outcome }}\`, \`stage3=${{ steps.ai_build.outcome }}\`)"
+          else
+            echo "⚠️ **AI Repair Did Not Complete** (\`status=${STATUS:-failed}\`)"
+          fi
+          echo ""
+          if [ -n "$SUMMARY" ]; then
+            printf '%s\n' "$SUMMARY"
+          elif [ -n "$MSG" ]; then
+            echo '```text'
+            printf '%s\n' "${MSG:0:1500}"
+            echo '```'
+          fi
+          echo ""
+          echo "---"
+          echo "- Workflow run: ${RUN_URL}"
+          echo "- _If you want me to proceed differently (e.g., apply a specific workaround), reply with \`/ai-fix <your instructions>\`._"
+        } > "$COMMENT_FILE"
+        gh issue comment "${{ inputs.issue-number }}" --body-file "$COMMENT_FILE"
 
     - name: Enforce strict mode on verification failure
       if: inputs.strict == 'true' && (steps.gate.outputs.should_run != 'true' || steps.ai_run.outcome != 'success' || (steps.ai_run.outputs.status == 'patched' && (steps.ai_pkgcheck.outcome != 'success' || steps.ai_build.outcome != 'success')))

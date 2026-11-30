@@ -70,6 +70,7 @@ from engine.repair import (
     build_merry_docker_cmd,
     build_redaction_values,
     collect_merry_container_env,
+    extract_merry_final_summary,
     has_merry_provider_config,
     redact_sensitive_text,
     render_repair_prompt,
@@ -461,6 +462,23 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             skill_text = skill_md.read_text(encoding="utf-8")
             self.assertIn("name: gentoo-overlay-repair", skill_text)
             self.assertIn("description:", skill_text)
+            self.assertIn("NO cross-package monkey-patches", skill_text)
+            self.assertIn("NO invasive source patches on `9999` live ebuilds", skill_text)
+
+            sample_stream = (
+                "Performing Global Updates\n"
+                "Using single-target PYTHON_TARGETS=python3_15 for dev-python/* and app-misc/bilihud\n"
+                "tool: run_process emerge --pretend =app-misc/bilihud-9999 (.)\n"
+                "\n"
+                "**Outcome**: No changes (external blocker)\n"
+                "**Diagnosis**: dev-python/qasync-0.28.0 lacks Python 3.15 context kwarg.\n"
+            )
+            final_msg = extract_merry_final_summary(sample_stream)
+            self.assertEqual(
+                final_msg,
+                "**Outcome**: No changes (external blocker)\n"
+                "**Diagnosis**: dev-python/qasync-0.28.0 lacks Python 3.15 context kwarg.",
+            )
 
             # 4b. Secret & base-URL host redaction must scrub credentials without mangling unrelated words
             redactions = build_redaction_values(

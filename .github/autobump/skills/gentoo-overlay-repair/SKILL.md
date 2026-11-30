@@ -1,66 +1,60 @@
 ---
 name: gentoo-overlay-repair
-description: Fast triage, decision rules, Portage PYTHON_TARGETS debugging, and verification playbook for autonomous Gentoo overlay CI repairs.
+description: Fast triage, hard Gentoo packaging boundaries, early-stop rules, and Portage verification playbook for autonomous Gentoo overlay CI repairs.
 ---
 
 # Gentoo Overlay Autonomous Repair Playbook
 
-Use this playbook on every CI repair task to diagnose accurately, avoid wasting build time, and decide cleanly whether to patch or exit.
+Use this playbook on every CI repair task to triage cheaply, respect Gentoo packaging boundaries, and either deliver a clean packaging fix or stop early with an actionable report for the maintainer.
 
-## 1. Fast Triage Before Heavy Builds
+## 1. Cheap Triage & Early-Stop First (Before Heavy Builds)
 
-Read the prompt context in this exact order before running `emerge`:
-1. **Failure Summary** & **Maintainer Issue Discussion & Hints** (often already states the exact root cause or upstream blocker).
+Read the prompt context in this exact order **before** running `emerge`:
+1. **Failure Summary** & **Maintainer Issue Discussion & Hints** (authoritative human/bot context — read every comment carefully!).
 2. **Exact CI Build & Reproduction Parameters** (`atom`, `build_mode`, `USE`, `test`, `live`, `PYTHON_TARGET`, smoke test).
 3. **Current Ebuild** & **Logs** (if attached).
 
-Before compiling dependencies, run a quick `--pretend` check (`emerge --pretend --verbose ...`) to inspect:
-- Whether the dependency graph is solvable at all.
-- Which exact `USE` flags and `PYTHON_TARGETS` Portage selected for the target package (confirm the requested `PYTHON_TARGET` is actually active, not masked or dropped!).
+**Check cheaply before compiling heavy dependencies:**
+- If Maintainer Issue comments already state an **external blocker** (e.g. "Waiting for upstream `qasync` 0.28.0 to release a Python 3.15 fix") and **no newer maintainer comment explicitly asks for a workaround**:
+  - First verify cheaply (inspect `/overlay/<blocking-pkg>/`, `/var/db/repos/gentoo/<blocking-pkg>/`, `emerge --pretend --verbose <atom>`, or upstream version/metadata) whether the blocking condition is **still unchanged**.
+  - If the blocker is still unchanged and cannot be fixed inside your allowed writable paths: **STOP EARLY immediately** (do NOT spend 30-60 minutes compiling PyQt6/Qt/Rust/etc. just to re-confirm a known external blocker!). Write a clear report for the maintainer and exit cleanly with zero edits.
+- Run `emerge --pretend --verbose ...` before any real `emerge` to verify dependency solvability and confirm the requested `USE` / `PYTHON_TARGETS` (e.g. `python3_15`) are actually active on the target atom.
 
-## 2. Classify the Problem & Exit Criteria
+## 2. Hard Gentoo Packaging Boundaries (MUST OBEY)
 
-Always classify the root cause into one of four outcomes and act decisively:
+Unless a **newer maintainer comment explicitly instructs you to override a rule**, stay strictly within clean Gentoo packaging fixes:
 
-### A. Fixable Inside Allowed Writable Paths (`<cat>/<pn>/` and `licenses/`)
-Examples: missing `DEPEND`/`RDEPEND`/`BDEPEND`, wrong `USE` flag, stale `SRC_URI`/`Manifest`, broken `src_configure`/`src_compile`/`src_install`/`python_test`, missing patch in `files/`, `pkgcheck` QA error.
-- Apply the minimal, clean fix strictly inside allowed writable paths.
-- Verify build, tests (when `test=true`), smoke test, and `pkgcheck` (if installed).
-- Leave the repaired files cleanly on disk (never run `git commit` or `git push`) and summarize root cause, fix, and verification commands.
+### Allowed Fixes (Packaging Layer)
+- Ebuild metadata & dependencies (`DEPEND`, `RDEPEND`, `BDEPEND`, `PDEPEND`, sub-slots `:=`, `IUSE`, `REQUIRED_USE`, `PYTHON_COMPAT`).
+- Build/install/test environment plumbing (`src_configure`, `src_compile`, `src_install`, `python_test`, e.g. `QT_QPA_PLATFORM=offscreen`, `EPYTEST_PLUGINS`, `DISTUTILS_ARGS`, `mycmakeargs`, `emesonargs`).
+- Updating `SRC_URI`, thin `Manifest` (`DIST` entries with `BLAKE2B` + `SHA512`), `metadata.xml`, or custom `licenses/`.
+- Small, clean, well-scoped upstream backport patches in `files/` **only for fixed-version release ebuilds** (e.g. cherry-picking an upstream build fix for a new compiler/Python/library version).
 
-### B. Already Fixed / Cannot Reproduce on Current Tree
-Examples: a `9999` live ebuild or upstream dependency was already fixed since the Issue was opened, so the exact CI `emerge` + `test` + smoke test pass cleanly with **zero changes**.
-- Double-check that you truly ran with the **exact** CI parameters (`USE`, `FEATURES="test"`, `PYTHON_TARGET`, and `EPYTHON=python3.XX` for smoke test).
-- Once confirmed green with zero edits needed: **STOP immediately and exit cleanly**. Report that the package now builds and passes all tests/smoke tests as-is, so no patch is needed and the Issue can be closed.
-- Do **NOT** keep hunting for hypothetical bugs or trying to edit `.github/` CI scripts (they are read-only).
+### Forbidden Hacks (STOP & Escalate to Maintainer Instead!)
+1. **NO cross-package monkey-patches**: Never patch package A to monkey-patch a runtime bug inside dependency B (e.g. patching `app-misc/bilihud` to monkey-patch `qasync.QEventLoop`). If B is in this overlay, tell the maintainer to fix B directly (e.g. run `/ai-fix` on `dev-python/qasync`); if B is upstream/main-tree, report it as an external blocker.
+2. **NO invasive source patches on `9999` live ebuilds**: `9999` tracks upstream HEAD and shifts constantly; do not add custom feature/workaround `files/*.patch` onto `9999` ebuilds unless the maintainer explicitly asks for one.
+3. **NO test-gutting to force green**: Never delete, comment out, or skip failing tests (`-k "not ..."` / `EPYTEST_DESELECT`) just to make `emerge` pass — unless the maintainer explicitly approves skipping that test in an Issue comment, or the test fails purely due to missing headless CI plumbing (like `QT_QPA_PLATFORM=offscreen` or a missing `test? ( ... )` BDEPEND).
+4. **NO out-of-scope edits**: Never attempt to edit `.github/` or other packages outside your allowed writable paths.
 
-### C. External Blocker Outside Allowed Writable Paths
-Examples:
-- A Gentoo main-tree package or a **different** overlay package (not in your writable paths) lacks `python3_15` support or has an upstream runtime incompatibility (e.g., `qasync` failing under `python3_15` when your writable path is `app-misc/bilihud`).
-- Upstream distfile server outage / 404 / removed release with no valid replacement.
-- Prove the blocker concisely with concrete evidence (`emerge --pretend` output, exact traceback, or dependency ebuild inspection).
-- Revert any experimental edits in your writable paths, **exit promptly**, and state the exact blocking package/error so the maintainer knows why it cannot be fixed inside `<cat>/<pn>/`.
+## 3. Four Outcomes & Clean Exit Criteria
 
-### D. Read-Only CI / Infrastructure Issues
-- `/overlay/.github/` and other packages are read-only by design. If you hit a container/CI bug, note it concisely in your final report without attempting out-of-scope edits.
+Classify the task into one of four outcomes and act decisively:
 
-## 3. Portage & Iteration Speed Tips
+- **A. Clean Packaging Fix (`patched`)**: Fix inside allowed writable paths -> verify with `emerge` + tests (if `test=true`) + smoke test + `pkgcheck` (if installed) -> leave files cleanly on disk (never run `git commit`/`git push`).
+- **B. Already Fixed / Cannot Reproduce (`no_changes`)**: Exact CI `emerge` + `test` + smoke test (with exact `USE` / `PYTHON_TARGET` / `EPYTHON`) pass cleanly with zero edits -> **STOP immediately**, leave workspace untouched, and report that the issue can be closed.
+- **C. External Blocker or Out-of-Boundary Hack Required (`no_changes`)**: Root cause lives in another package/upstream, or fixing it inside `<cat>/<pn>/` would violate Section 2 -> revert any experimental edits, **STOP promptly**, explain the exact blocker, and list concrete options so the maintainer can reply with `/ai-fix <decision>` if they want an override.
+- **D. Read-Only CI / Infra Bug (`no_changes`)**: Note the CI/container issue clearly in your final report without editing read-only paths.
 
-- **Inspect `PYTHON_TARGETS` config first** when `PYTHON_TARGET` is set:
-  - Check `/etc/portage/package.use/00-python-target`, `/etc/portage/package.use/10-target`, and `/etc/portage/profile/use.stable.mask`.
-  - Confirm `emerge --pretend --verbose <atom>` shows the requested `python3_XX` enabled on `<atom>` before starting a long compile.
-- **Iterate fast with `ebuild` phases**:
-  - Once dependencies are installed via `emerge`, test ebuild/patch edits directly with:
-    `ebuild /overlay/<cat>/<pn>/<pf>.ebuild clean unpack prepare configure compile test`
-  - Only run a full `emerge` + smoke test for final end-to-end verification.
-- **Avoid wasteful `sleep` polling loops**:
-  - Prefer running `emerge` / `ebuild` directly in the foreground (or with a generous command timeout) rather than backgrounding and repeatedly calling `sleep`.
-- **Running smoke tests for `PYTHON_TARGET`**:
-  - Always set `EPYTHON=python3.XX` (e.g., `EPYTHON=python3.15 bash /overlay/.github/smoke/<cat>/<pn>.sh`) so `python3` resolves to the exact target interpreter under test.
+## 4. Portage & Iteration Speed Tips
 
-## 4. Gentoo Overlay Guardrails
+- **Inspect `PYTHON_TARGETS` first** when `PYTHON_TARGET` is set (`/etc/portage/package.use/00-python-target`, `10-target`, `/etc/portage/profile/use.stable.mask`) and verify `emerge --pretend --verbose <atom>` shows the target `python3_XX` enabled.
+- **Iterate fast with `ebuild` phases**: Once dependencies are installed via `emerge`, test edits with `ebuild /overlay/<cat>/<pn>/<pf>.ebuild clean unpack prepare configure compile test` before doing a final `emerge` + smoke test.
+- **Avoid `sleep` polling loops**: Prefer foreground commands with generous timeouts rather than backgrounding and calling `sleep`.
+- **Smoke test with `EPYTHON`**: When `PYTHON_TARGET` is set, run `EPYTHON=python3.XX bash /overlay/.github/smoke/<cat>/<pn>.sh`.
 
-- Unquoted `EAPI=8` and valid GLEP 76 copyright header (`# Copyright YYYY Gentoo Authors` or `YYYY-2026`).
-- Keep `Manifest` thin (`DIST` entries with `BLAKE2B` and `SHA512` only) when `SRC_URI` changes.
-- **NEVER** leave stray non-Portage files (`.log`, `.bak`, `.sh`, `__pycache__`, notes) inside `<cat>/<pn>/`.
-- Never run `git commit` or `git push`.
+## 5. Final Report Format (Posted Directly to the GitHub Issue)
+
+Your **final message** after all tool calls will be posted directly onto the GitHub Issue for the maintainer to review and decide next steps. Keep it concise, factual, and structured:
+- **Outcome**: `Patched` / `No changes (external blocker)` / `No changes (already passes)` / `No changes (needs maintainer decision)`
+- **Diagnosis**: Concise root cause with key evidence (package versions, exact error, or verification result).
+- **Action / Options**: What was changed & verified (if patched), OR clear options for the maintainer (e.g. wait for upstream, fix `<other/pkg>`, or reply `/ai-fix <explicit instruction>` to override).
