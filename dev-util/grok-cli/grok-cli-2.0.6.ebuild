@@ -23,7 +23,9 @@ BDEPEND="app-arch/zstd"
 QA_PREBUILT="usr/bin/grok"
 
 src_unpack() {
-	zstd -q -dc "${DISTDIR}/${A}" > "${WORKDIR}/grok" || die
+	# Portage populates ${DISTDIR}/${A} as a symlink, which zstd refuses as a
+	# positional file argument; feed it via stdin instead.
+	zstd -dc < "${DISTDIR}/${A}" > "${WORKDIR}/grok" || die
 }
 
 src_install() {
