@@ -202,6 +202,13 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }
 
+[packages."net-misc/115life"]
+detect = { type = "nvchecker", source = "regex", url = "https://appversion.115.com/1/web/1.0/api/getOneVerson?app_os=75", regex = '115Life_([0-9]+(?:\.[0-9]+)+)\.deb' }
+strategy = { type = "github-release", url_template = "https://down.115.com/client/115pc/lin/115Life_{ver}.deb", dist_template = "115Life_{ver}.deb" }
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-bin" }
+
 [packages."net-misc/baidunetdisk"]
 detect = { type = "nvchecker", source = "regex", url = "https://pan.baidu.com/disk/cmsdata?do=client", regex = 'baidunetdisk_([0-9]+(?:\.[0-9]+)+)_amd64\.deb' }
 strategy = { type = "github-release", url_template = "https://issuecdn.baidupcs.com/issue/netdisk/LinuxGuanjia/{ver}/baidunetdisk_{ver}_amd64.deb", dist_template = "baidunetdisk_{ver}_amd64.deb" }

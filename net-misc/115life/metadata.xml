@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>locez@locez.com</email>
+		<name>Locez</name>
+	</maintainer>
+	<longdescription lang="en">
+		115 Life (115shenghuo) is the official Linux desktop client for 115 Cloud,
+		providing file management, high-speed upload/download, offline downloads,
+		and built-in media playback.
+	</longdescription>
+</pkgmetadata>
