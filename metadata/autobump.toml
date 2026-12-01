@@ -125,6 +125,14 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }
 
+[packages."dev-util/magpie-bin"]
+detect = { type = "nvchecker", source = "github", github = "yetone/magpie", use_latest_release = true, prefix = "v" }
+strategy = { type = "github-release", url_template = "https://github.com/yetone/magpie/releases/download/v{ver}/magpie-cli-linux-amd64", dist_template = "magpie-bin-{ver}-cli-amd64", extra_dists = [{ url_template = "https://github.com/yetone/magpie/releases/download/v{ver}/magpie-cli-linux-arm64", dist_template = "magpie-bin-{ver}-cli-arm64" }, { url_template = "https://github.com/yetone/magpie/releases/download/v{ver}/magpie-linux-amd64", dist_template = "magpie-bin-{ver}-gui-amd64" }, { url_template = "https://github.com/yetone/magpie/releases/download/v{ver}/magpie-linux-arm64", dist_template = "magpie-bin-{ver}-gui-arm64" }, { url_template = "https://raw.githubusercontent.com/yetone/magpie/v{ver}/site/public/img/icon-256.png", dist_template = "magpie-bin-{ver}-icon-256.png" }] }
+cadence = "weekly"
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-bin" }
+
 [packages."media-libs/libdicom"]
 detect = { type = "nvchecker", source = "github", github = "ImagingDataCommons/libdicom", use_latest_release = true, prefix = "v" }
 strategy = { type = "github-release", url_template = "https://github.com/ImagingDataCommons/libdicom/releases/download/v{ver}/libdicom-{ver}.tar.xz", dist_template = "libdicom-{ver}.tar.xz" }
