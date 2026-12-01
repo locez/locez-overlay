@@ -20,6 +20,10 @@ on:
         description: "Test 9999 live ebuild"
         type: boolean
         default: false
+      python_target:
+        description: "Optional PYTHON_TARGETS impl to test (e.g. python3_15)"
+        required: false
+        default: ""
       runner:
         description: "Runner target for stage3 build-test (auto = self-hosted X64/ARM64 matching package KEYWORDS)"
         type: choice
@@ -179,6 +183,7 @@ jobs:
         with:
           package: ${{ matrix.pkg }}
           live: ${{ inputs.live }}
+          python-target: ${{ inputs.python_target }}
           log-dir: ${{ runner.temp }}/build-logs
 
       - name: Upload Portage build logs on failure
