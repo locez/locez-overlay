@@ -118,6 +118,13 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }
 
+[packages."dev-util/grok-cli"]
+detect = { type = "nvchecker", source = "regex", url = "https://x.ai/cli/unified/latest", regex = "([0-9]+\\.[0-9]+\\.[0-9]+)" }
+strategy = { type = "github-release", url_template = "https://x.ai/cli/unified/agent-host-{ver}-linux-x86_64.zst", dist_template = "grok-cli-{ver}-amd64.zst", extra_dists = [{ url_template = "https://x.ai/cli/unified/agent-host-{ver}-linux-aarch64.zst", dist_template = "grok-cli-{ver}-arm64.zst" }] }
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-bin" }
+
 [packages."media-libs/libdicom"]
 detect = { type = "nvchecker", source = "github", github = "ImagingDataCommons/libdicom", use_latest_release = true, prefix = "v" }
 strategy = { type = "github-release", url_template = "https://github.com/ImagingDataCommons/libdicom/releases/download/v{ver}/libdicom-{ver}.tar.xz", dist_template = "libdicom-{ver}.tar.xz" }
