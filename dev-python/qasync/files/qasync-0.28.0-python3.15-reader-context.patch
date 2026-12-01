@@ -1,0 +1,70 @@
+From: Locez <locez@locez.com>
+Subject: [PATCH] Accept and forward context keyword in _add_reader/_add_writer
+
+CPython 3.15 passes context=self._context from _SelectorTransport._add_reader
+and _add_writer into the event loop's _add_reader/_add_writer methods.
+Accept context=None and forward it through __on_notifier_ready to call_soon
+so socket callbacks execute in the caller's contextvars.Context.
+
+--- a/src/qasync/__init__.py
++++ b/src/qasync/__init__.py
+@@ -521,7 +521,7 @@ class _QEventLoop:
+         """Get time according to event loop's clock."""
+         return time.monotonic()
+ 
+-    def _add_reader(self, fd, callback, *args):
++    def _add_reader(self, fd, callback, *args, context=None):
+         """Register a callback for when a file descriptor is ready for reading."""
+         self._check_closed()
+ 
+@@ -540,7 +540,7 @@ class _QEventLoop:
+         self.__log_debug("Adding reader callback for file descriptor %s", fd)
+         notifier.activated["int"].connect(
+             lambda: self.__on_notifier_ready(
+-                self._read_notifiers, notifier, fd, callback, args
++                self._read_notifiers, notifier, fd, callback, args, context=context
+             )  # noqa: C812
+         )
+         self._read_notifiers[fd] = notifier
+@@ -560,7 +560,7 @@ class _QEventLoop:
+             notifier.activated["int"].disconnect()
+             return True
+ 
+-    def _add_writer(self, fd, callback, *args):
++    def _add_writer(self, fd, callback, *args, context=None):
+         """Register a callback for when a file descriptor is ready for writing."""
+         self._check_closed()
+         try:
+@@ -581,7 +581,7 @@ class _QEventLoop:
+         self.__log_debug("Adding writer callback for file descriptor %s", fd)
+         notifier.activated["int"].connect(
+             lambda: self.__on_notifier_ready(
+-                self._write_notifiers, notifier, fd, callback, args
++                self._write_notifiers, notifier, fd, callback, args, context=context
+             )  # noqa: C812
+         )
+         self._write_notifiers[fd] = notifier
+@@ -615,7 +615,7 @@ class _QEventLoop:
+             if notifiers.get(fd, None) is notifier:
+                 notifier.setEnabled(True)
+ 
+-    def __on_notifier_ready(self, notifiers, notifier, fd, callback, args):
++    def __on_notifier_ready(self, notifiers, notifier, fd, callback, args, context=None):
+         if fd not in notifiers:
+             self._logger.warning(
+                 "Socket notifier for fd %s is ready, even though it should "
+@@ -633,7 +633,13 @@ class _QEventLoop:
+         self.__log_debug("Socket notifier for fd %s is ready", fd)
+         notifier.setEnabled(False)
+         self.call_soon(
+-            self.__notifier_cb_wrapper, notifiers, notifier, fd, callback, args
++            self.__notifier_cb_wrapper,
++            notifiers,
++            notifier,
++            fd,
++            callback,
++            args,
++            context=context,
+         )
+ 
+     # Methods for interacting with threads.
