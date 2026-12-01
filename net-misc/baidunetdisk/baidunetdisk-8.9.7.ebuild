@@ -15,6 +15,8 @@ SLOT="0"
 KEYWORDS="-* ~amd64"
 RESTRICT="strip mirror bindist"
 
+# Note: dev-cpp/gtkmm:2.4 is verified required by 8.9.7 binaries;
+# re-check whether newer releases still link against it.
 RDEPEND="
 	app-accessibility/at-spi2-core:2
 	app-crypt/p11-kit
