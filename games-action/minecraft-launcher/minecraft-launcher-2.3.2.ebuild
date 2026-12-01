@@ -54,7 +54,7 @@ src_install() {
 
 pkg_postinst() {
 	xdg_pkg_postinst
-	elog "before launch："
-	elog "1. make sure install a video driver（nvidia-drivers or mesa）"
-	elog "2. game data store in ~/.minecraft"
+	elog "Before launching:"
+	elog "1. Make sure a video driver (nvidia-drivers or mesa) is installed."
+	elog "2. Game data is stored in ~/.minecraft."
 }
