@@ -9,6 +9,7 @@ from typing import Any
 
 from ..common import BumpError, BumpSkip, get_local_version, parse_manifest, register_local_version_hook
 from ..schema import AutomationConfig, PackageSpec
+from .antigravity import bump_antigravity_cli
 from .base import BumpContext, CustomDetectFn, GuardAlertFn, Strategy, StrategyPlugin
 from .cn_apps import bump_dingtalk, bump_feishu, bump_wps_office
 from .go_vendor import bump_go_vendor
@@ -33,6 +34,7 @@ __all__ = [
 PLUGINS: dict[str, StrategyPlugin] = {
     "pypi": StrategyPlugin(bump=bump_pypi),
     "github-release": StrategyPlugin(bump=bump_github_release),
+    "antigravity-cli": StrategyPlugin(bump=bump_antigravity_cli),
     "cider": StrategyPlugin(bump=bump_cider),
     "proton-ge": StrategyPlugin(bump=bump_proton_ge),
     "dwproton": StrategyPlugin(bump=bump_dwproton),

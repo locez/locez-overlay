@@ -111,6 +111,13 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-full", test = false }
 
+[packages."dev-util/antigravity-cli"]
+detect = { type = "nvchecker", source = "regex", url = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json", regex = '"version"\s*:\s*"([0-9]+(?:\.[0-9]+)+)"' }
+strategy = "antigravity-cli"
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-bin" }
+
 [packages."media-libs/libdicom"]
 detect = { type = "nvchecker", source = "github", github = "ImagingDataCommons/libdicom", use_latest_release = true, prefix = "v" }
 strategy = { type = "github-release", url_template = "https://github.com/ImagingDataCommons/libdicom/releases/download/v{ver}/libdicom-{ver}.tar.xz", dist_template = "libdicom-{ver}.tar.xz" }

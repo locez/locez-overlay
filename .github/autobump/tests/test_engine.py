@@ -24,7 +24,7 @@ from engine.builder import (
     resolve_target_atom,
 )
 from engine.cli import detect_shared_smoke_dependents, detect_toml_changed_packages, resolve_package_arches
-from engine.common import BumpError, bump_ebuild_copyright_year, get_local_version, version_key
+from engine.common import BumpError, BumpSkip, bump_ebuild_copyright_year, get_local_version, version_key
 from engine.context import FailureContext, _select_latest_ebuild, extract_issue_failure_info, format_trusted_issue_comments
 from engine.deps import (
     DEPS_PLACEHOLDER,
@@ -50,6 +50,7 @@ from engine.detect import filter_throttled_updates
 from engine.git_pr import merge_pr, publish_pr
 from engine.notify import extract_log_excerpt, format_issue_meta, format_telegram_event, parse_issue_meta
 from engine.plugins import PLUGINS, STRATEGIES
+from engine.plugins.antigravity import bump_antigravity_cli
 from engine.plugins.base import BumpContext
 from engine.plugins.cn_apps import WPS_SECURITY_KEY, sign_wps_url
 from engine.plugins.kernel import _extract_filesdir_patches
@@ -1114,6 +1115,107 @@ build = { mode = "emerge-full" }
             self.assertTrue(new_eb.is_file())
             self.assertIn('MY_SIGN="1-abcdef123456-70000000"', new_eb.read_text(encoding="utf-8"))
             self.assertIn("DIST qqmusic-1.2.0_amd64.deb ", (pdir / "Manifest").read_text(encoding="utf-8"))
+
+    def test_bump_antigravity_cli_updates_build_id_manifest_and_validates_sync(self) -> None:
+        import hashlib
+        from unittest.mock import patch
+
+        payloads = {
+            "linux_amd64": b"amd64-glibc-tar",
+            "linux_amd64_musl": b"amd64-musl-tar",
+            "linux_arm64": b"arm64-glibc-tar",
+            "linux_arm64_musl": b"arm64-musl-tar",
+        }
+        url_paths = {
+            "linux_amd64": "linux-x64/cli_linux_x64.tar.gz",
+            "linux_amd64_musl": "linux-x64-musl/cli_linux_x64_musl.tar.gz",
+            "linux_arm64": "linux-arm/cli_linux_arm64.tar.gz",
+            "linux_arm64_musl": "linux-arm-musl/cli_linux_arm64_musl.tar.gz",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "dev-util" / "antigravity-cli"
+            pdir.mkdir(parents=True)
+            (pdir / "antigravity-cli-1.5.20.ebuild").write_text(
+                'EAPI=8\nMY_BUILD_ID="1111111111111111"\n',
+                encoding="utf-8",
+            )
+            spec = PackageSpec(
+                pkg="dev-util/antigravity-cli",
+                strategy="antigravity-cli",
+                detect={"type": "nvchecker", "url": "https://mirror.example.invalid/manifests/linux_amd64.json"},
+            )
+            cfg = AutomationConfig(
+                repo_root=root,
+                overlay=OverlayConfig(name="test", repository="org/test", base_branch="master", maintainer="me"),
+                build=load_config(REPO_ROOT).build,
+                notify=load_config(REPO_ROOT).notify,
+                ai_repair=load_config(REPO_ROOT).ai_repair,
+                packages={"dev-util/antigravity-cli": spec},
+            )
+
+            def make_http_get(versions: dict[str, str], build_id: str = "2222222222222222", bad_sha: bool = False):
+                def _get(url: str) -> str:
+                    plat = url.rsplit("/", 1)[-1].removesuffix(".json")
+                    ver = versions[plat]
+                    sha = ("0" * 128) if bad_sha else hashlib.sha512(payloads[plat]).hexdigest()
+                    return json.dumps(
+                        {
+                            "version": ver,
+                            "url": f"https://storage.example.invalid/antigravity-cli/{ver}-{build_id}/{url_paths[plat]}",
+                            "sha512": sha,
+                        }
+                    )
+
+                return _get
+
+            def fake_download(url: str, dest: Path) -> Path:
+                for plat, suffix in url_paths.items():
+                    if url.endswith(suffix):
+                        dest.write_bytes(payloads[plat])
+                        return dest
+                raise AssertionError(f"Unexpected download URL: {url}")
+
+            # 1. Lagging arm64 platform raises BumpSkip
+            work1 = root / "work1"
+            work1.mkdir()
+            lag_versions = {p: "1.5.21" for p in payloads}
+            lag_versions["linux_arm64"] = "1.5.20"
+            with (
+                patch("engine.plugins.antigravity.http_get_text", side_effect=make_http_get(lag_versions)),
+                self.assertRaises(BumpSkip),
+            ):
+                bump_antigravity_cli(BumpContext(cfg=cfg, spec=spec, target_ver="1.5.21", work=work1))
+
+            # 2. Checksum mismatch raises BumpError
+            work2 = root / "work2"
+            work2.mkdir()
+            all_new = {p: "1.5.21" for p in payloads}
+            with (
+                patch("engine.plugins.antigravity.http_get_text", side_effect=make_http_get(all_new, bad_sha=True)),
+                patch("engine.plugins.antigravity.download_file", side_effect=fake_download),
+                self.assertRaises(BumpError),
+            ):
+                bump_antigravity_cli(BumpContext(cfg=cfg, spec=spec, target_ver="1.5.21", work=work2))
+
+            # 3. Happy path updates MY_BUILD_ID, replaces ebuild, and writes all 4 Manifest entries
+            work3 = root / "work3"
+            work3.mkdir()
+            with (
+                patch("engine.plugins.antigravity.http_get_text", side_effect=make_http_get(all_new)),
+                patch("engine.plugins.antigravity.download_file", side_effect=fake_download),
+            ):
+                new_ver = bump_antigravity_cli(BumpContext(cfg=cfg, spec=spec, target_ver="1.5.21", work=work3))
+
+            self.assertEqual(new_ver, "1.5.21")
+            self.assertFalse((pdir / "antigravity-cli-1.5.20.ebuild").exists())
+            new_eb = pdir / "antigravity-cli-1.5.21.ebuild"
+            self.assertTrue(new_eb.is_file())
+            self.assertIn('MY_BUILD_ID="2222222222222222"', new_eb.read_text(encoding="utf-8"))
+            manifest = (pdir / "Manifest").read_text(encoding="utf-8")
+            for suffix in ("amd64-glibc", "amd64-musl", "arm64-glibc", "arm64-musl"):
+                self.assertIn(f"DIST antigravity-cli-1.5.21-{suffix}.tar.gz ", manifest)
 
     def test_parse_zig_zon_and_vendor_zig_deps(self) -> None:
         import tarfile
