@@ -23,6 +23,7 @@ from engine.builder import (
     render_repair_container_entrypoint,
     resolve_target_atom,
 )
+from engine.cache import CachePrunePolicy, prune_local_cache
 from engine.cli import detect_shared_smoke_dependents, detect_toml_changed_packages, resolve_package_arches
 from engine.common import BumpError, BumpSkip, bump_ebuild_copyright_year, get_local_version, version_key
 from engine.context import FailureContext, _select_latest_ebuild, extract_issue_failure_info, format_trusted_issue_comments
@@ -175,6 +176,7 @@ class TestBuilderScripts(unittest.TestCase):
                 self.assertIn("PORTAGE_LOGDIR=/build-logs", script)
                 self.assertIn("-binpkg-request-signature", script)
                 self.assertIn("buildpkg", script)
+                self.assertIn("binpkg-multi-instance", script)
                 self.assertIn("PROFILE=default/linux/amd64/23.0/desktop", script)
                 self.assertIn('eselect profile set "${PROFILE}"', script)
                 self.assertIn('aarch64) GENTOO_ARCH="arm64"; BINHOST_SUBARCH="arm64" ;;', script)
@@ -183,10 +185,23 @@ class TestBuilderScripts(unittest.TestCase):
                 self.assertIn("-merge-sync", script)
                 self.assertNotIn("--binpkg-respect-use", script)
                 self.assertNotIn('MAKEOPTS="-j$(nproc)"', script)
+                self.assertIn('CI_FORCE_TREE_SYNC', script)
+                self.assertIn("net-libs/webkit-gtk heavy-mem.conf", script)
+                self.assertNotIn("chown -R portage:portage /var/cache/distfiles", script)
+                self.assertIn("cp -af /seed-distfiles/. /var/cache/distfiles/", script)
+                self.assertIn("chown portage:portage /var/cache/distfiles /var/cache/distfiles/git3-src", script)
                 if spec.build.mode != "dep-resolve":
-                    self.assertIn('--jobs="${NPROC}" --load-average="${NPROC}"', script)
+                    self.assertIn('--jobs="${EMERGE_JOBS}" --load-average="${LOAD_AVG}"', script)
                     self.assertIn(f"--usepkg-exclude={pkg}", script)
                     self.assertIn(f"--buildpkg-exclude={pkg}", script)
+                    self.assertIn("CI_ENABLE_CCACHE", script)
+                    self.assertIn("--usepkgonly", script)
+                    self.assertIn("base_dir = /var/tmp/portage", script)
+                    self.assertIn("hash_dir = false", script)
+                    self.assertIn("CI_ENABLE_SCCACHE", script)
+                    self.assertIn("[[ -s /usr/local/bin/sccache && -x /usr/local/bin/sccache && -d /var/cache/sccache ]]", script)
+                    self.assertIn('export RUSTC_WRAPPER="/usr/local/bin/sccache"', script)
+                    self.assertIn("CI_ENABLE_GOCACHE", script)
                 if spec.build.mode == "emerge-full" and spec.build.test:
                     self.assertIn(f"echo '{pkg}", script)
                     self.assertIn("test", script.split("/etc/portage/package.use/10-target")[0].splitlines()[-1])
@@ -447,7 +462,8 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
                 )
                 self.assertIn("/usr/local/bin/merry --sandbox off --trust-workspace yes --always-approve run --no-preferences -", script)
                 if not hot:
-                    self.assertIn("chown -R portage:portage /var/cache/distfiles", script)
+                    self.assertIn("chown portage:portage /var/cache/distfiles /var/cache/distfiles/git3-src", script)
+                    self.assertIn("net-libs/webkit-gtk heavy-mem.conf", script)
                     self.assertIn("app-misc/bilihud run-tests.conf", script)
                     self.assertIn("python_targets_python3_15", script)
                     self.assertIn("00-python-target", script)
@@ -1407,6 +1423,169 @@ build = { mode = "emerge-full" }
                 (stage / "demo-1.0.0" / "vendor" / "sub" / "lib.txt").read_text(encoding="utf-8"),
                 "from-submodule\n",
             )
+
+
+class TestLocalCachePrune(unittest.TestCase):
+    def test_prune_binpkgs_dead_versions_and_lru_watermark(self) -> None:
+        now = 1_800_000_000.0
+        day = 86400.0
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_root = root / "cache"
+            tree = cache_root / "gentoo-tree"
+            binpkgs = cache_root / "binpkgs"
+            (tree / "net-libs" / "webkit-gtk").mkdir(parents=True)
+            (tree / "net-libs" / "webkit-gtk" / "webkit-gtk-2.48.1.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+            (tree / "dev-libs" / "foo").mkdir(parents=True)
+            (tree / "dev-libs" / "foo" / "foo-1.0.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+
+            def _make_file(path: Path, size_bytes: int, age_days: float) -> Path:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"x" * size_bytes)
+                ts = now - age_days * day
+                os.utime(path, (ts, ts))
+                return path
+
+            # Live with build-id (must survive dead-prune), dead & old (must be pruned), dead & recent (grace period)
+            live_wk = _make_file(binpkgs / "net-libs" / "webkit-gtk" / "webkit-gtk-2.48.1-2.gpkg.tar", 600_000, 3.0)
+            dead_old = _make_file(binpkgs / "net-libs" / "webkit-gtk" / "webkit-gtk-2.44.0-1.gpkg.tar", 600_000, 15.0)
+            dead_recent = _make_file(binpkgs / "net-libs" / "webkit-gtk" / "webkit-gtk-2.46.0-1.gpkg.tar", 600_000, 2.0)
+            live_old_foo = _make_file(binpkgs / "dev-libs" / "foo" / "foo-1.0-1.gpkg.tar", 600_000, 20.0)
+
+            policy = CachePrunePolicy(
+                binpkgs_max_gb=1.5 / 1024,      # ~1.5 MiB
+                binpkgs_target_gb=1.0 / 1024,   # ~1.0 MiB
+                dead_binpkg_grace_days=7.0,
+                min_live_ebuilds=2,
+            )
+            res = prune_local_cache(cache_root, policy=policy, now=now)
+            self.assertTrue(res["binpkgs"]["dead_prune_enabled"])
+            self.assertEqual(res["binpkgs"]["deleted_dead"], 1)
+            self.assertFalse(dead_old.exists())
+            # After dead_old is removed, 3 files (~1.8 MiB) > 1.5 MiB -> LRU evicts oldest (live_old_foo) -> ~1.2 MiB -> evicts live_wk -> ~0.6 MiB <= 1.0 MiB
+            self.assertEqual(res["binpkgs"]["deleted_lru"], 2)
+            self.assertFalse(live_old_foo.exists())
+            self.assertFalse(live_wk.exists())
+            self.assertTrue(dead_recent.exists())
+
+    def test_prune_binpkgs_skips_dead_prune_when_tree_incomplete(self) -> None:
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "cache"
+            pkg = cache_root / "binpkgs" / "dev-libs" / "bar" / "bar-1.0-1.gpkg.tar"
+            pkg.parent.mkdir(parents=True)
+            pkg.write_bytes(b"a" * 1024)
+            os.utime(pkg, (now - 30 * 86400, now - 30 * 86400))
+
+            res = prune_local_cache(cache_root, now=now)
+            self.assertFalse(res["binpkgs"]["dead_prune_enabled"])
+            self.assertEqual(res["binpkgs"]["deleted_dead"], 0)
+            self.assertTrue(pkg.exists())
+
+    def test_prune_distfiles_git3_src_and_go_build(self) -> None:
+        now = 1_800_000_000.0
+        day = 86400.0
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "cache"
+            dist = cache_root / "distfiles"
+            dist.mkdir(parents=True)
+
+            def _mk(path: Path, size_bytes: int, age_days: float) -> Path:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"z" * size_bytes)
+                ts = now - age_days * day
+                os.utime(path, (ts, ts))
+                return path
+
+            layout = _mk(dist / "layout.conf", 64, 120.0)
+            expired = _mk(dist / "old-app-1.0.tar.gz", 500_000, 75.0)
+            older = _mk(dist / "mid-app-2.0.tar.gz", 700_000, 20.0)
+            newest = _mk(dist / "new-app-3.0.tar.gz", 700_000, 1.0)
+
+            active_git = dist / "git3-src" / "active.git"
+            _mk(active_git / "FETCH_HEAD", 128, 5.0)
+            stale_git = dist / "git3-src" / "stale.git"
+            _mk(stale_git / "HEAD", 128, 120.0)
+            os.utime(stale_git, (now - 120 * day, now - 120 * day))
+
+            go_old = _mk(cache_root / "go-build" / "00" / "old", 800_000, 10.0)
+            go_new = _mk(cache_root / "go-build" / "01" / "new", 400_000, 1.0)
+            cc_file = _mk(cache_root / "ccache" / "0" / "obj", 1024, 120.0)
+            sc_file = _mk(cache_root / "sccache" / "0" / "rlib", 2048, 120.0)
+
+            policy = CachePrunePolicy(
+                distfiles_max_gb=1.0 / 1024,
+                distfiles_target_gb=0.8 / 1024,
+                distfiles_max_age_days=60.0,
+                git_max_age_days=90.0,
+                go_cache_max_gb=1.0 / 1024,
+                go_cache_target_gb=0.5 / 1024,
+            )
+            res = prune_local_cache(cache_root, policy=policy, now=now)
+            self.assertTrue(layout.exists())
+            self.assertFalse(expired.exists())
+            self.assertFalse(older.exists())
+            self.assertTrue(newest.exists())
+            self.assertTrue(active_git.is_dir())
+            self.assertFalse(stale_git.exists())
+            self.assertFalse(go_old.exists())
+            self.assertTrue(go_new.exists())
+            # ccache/sccache are managed natively by the tools, never deleted by prune_local_cache
+            self.assertTrue(cc_file.exists())
+            self.assertTrue(sc_file.exists())
+            self.assertEqual(res["distfiles"]["deleted_expired"], 1)
+            self.assertEqual(res["distfiles"]["deleted_lru"], 1)
+            self.assertEqual(res["distfiles"]["deleted_git_repos"], 1)
+            self.assertEqual(res["go_build"]["deleted"], 1)
+
+    def test_prune_policy_validation_symlinks_depth1_and_empty_packages_index(self) -> None:
+        with self.assertRaises(ValueError):
+            CachePrunePolicy(binpkgs_max_gb=-1.0)
+        with self.assertRaises(ValueError):
+            CachePrunePolicy(binpkgs_max_gb=10.0, binpkgs_target_gb=20.0)
+        with self.assertRaises(ValueError):
+            CachePrunePolicy(distfiles_max_age_days=-5.0)
+
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_root = root / "cache"
+            binpkgs = cache_root / "binpkgs"
+            outside = root / "outside.bin"
+            outside.write_bytes(b"o" * 2_000_000)
+
+            # Depth-1 single-instance binpkg + stale Packages index + symlink pointing outside
+            depth1 = binpkgs / "dev-libs" / "legacy-1.0.gpkg.tar"
+            depth1.parent.mkdir(parents=True)
+            depth1.write_bytes(b"d" * 600_000)
+            os.utime(depth1, (now - 86400, now - 86400))
+            pkg_index = binpkgs / "Packages"
+            pkg_index.write_text("CPV: dev-libs/legacy-1.0\n", encoding="utf-8")
+            (binpkgs / "dev-libs" / "ext-link.gpkg.tar").symlink_to(outside)
+
+            policy = CachePrunePolicy(binpkgs_max_gb=0.2 / 1024, binpkgs_target_gb=0.0)
+            res = prune_local_cache(cache_root, policy=policy, now=now)
+            self.assertEqual(res["binpkgs"]["deleted_lru"], 1)
+            self.assertFalse(depth1.exists())
+            self.assertFalse(pkg_index.exists())
+            self.assertTrue(outside.exists())
+
+    def test_cli_prune_cache_entrypoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "cache"
+            cache_root.mkdir()
+            proc = subprocess.run(
+                [sys.executable, str(AUTOBUMP_DIR / "main.py"), "prune-cache", "--cache-root", str(cache_root)],
+                cwd=str(REPO_ROOT),
+                text=True,
+                capture_output=True,
+                check=True,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["cache_root"], str(cache_root))
+            self.assertEqual(payload["policy"]["binpkgs_max_gb"], 150.0)
+            self.assertEqual(payload["policy"]["distfiles_max_gb"], 120.0)
 
 
 if __name__ == "__main__":

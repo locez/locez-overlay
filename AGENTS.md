@@ -250,11 +250,12 @@ Preserve these invariants when editing `.github/autobump/`, `.github/actions/`, 
    - **Never pass `--binpkg-respect-use=y` explicitly**: Portage already enables it by default for `--usepkg`/`--getbinpkg`; passing it explicitly silently disables `--autounmask-use`.
    - Always pass `--autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y` with `CONFIG_PROTECT="-*"` in CI `make.conf`.
    - When `build.test = true`, enable **both** `USE="test"` in `/etc/portage/package.use/10-target` AND `FEATURES="test"` in `/etc/portage/package.env/target`; otherwise Portage skips `test? ( ... )` `BDEPEND`s (e.g. `pytest`) during dependency resolution.
-   - Preserve parallel execution & binpkg/tree caching:
-     - `MAKEOPTS="-j${NPROC}"` + `emerge --jobs="${NPROC}" --load-average="${NPROC}"`.
-     - `FEATURES="... -merge-sync -binpkg-request-signature buildpkg parallel-fetch parallel-install"`.
+   - Preserve concurrency guards & binpkg/tree/compiler caching:
+     - `MAKEOPTS="-j${NPROC} -l${LOAD_AVG}"` + `emerge --jobs="${EMERGE_JOBS}" --load-average="${LOAD_AVG}"` (defaults: `NPROC=$(nproc)`, `EMERGE_JOBS=2`; self-hosted X64 sets `CI_MAKE_JOBS=4`, `CI_EMERGE_JOBS=1`, `CI_LOAD_AVERAGE=4`, `CI_HEAVY_MAKE_JOBS=2` throttling mega-RAM deps like `net-libs/webkit-gtk`).
+     - `FEATURES="... -merge-sync -binpkg-request-signature buildpkg binpkg-multi-instance parallel-fetch parallel-install"`.
      - `--usepkg --getbinpkg --usepkg-exclude=<pkg> --buildpkg-exclude=<pkg> --binpkg-changed-deps=y`.
-     - Daily Portage tree cache (`gentoo-tree-v1-YYYY-MM-DD`) and weekly CI binpkg cache (`gentoo-binpkgs-v1-YYYY-WVV-<py_tag>-*`), with host `sudo chown` + `if: always()` cache save so compiled dependencies survive retries.
+     - Self-hosted X64 with writable `/work` uses persistent local caches (`/work/gentoo-ci-cache/{gentoo-tree,binpkgs,distfiles,ccache,sccache,go-build}`, skipping `actions/cache`, never mounting `/var/tmp/portage` onto `/work`, with daily tree/`stage3` refresh and `main.py prune-cache` eviction: `binpkgs` 150G->110G, `distfiles` 120G->90G + 60d TTL / `git3-src` 90d TTL, `ccache` 50G, `sccache` 30G, `go-build` 5G->3G).
+     - Self-hosted ARM64 & GitHub-hosted keep ephemeral `actions/cache` (`gentoo-tree-v1-YYYY-MM-DD`, weekly `gentoo-binpkgs-v1-...` capped at 2 GiB on self-hosted ARM64 and 4 GiB on GitHub-hosted), with `if: always()` temp cache cleanup and `docker image prune -f` on self-hosted non-local runners.
    - In `--python-target` mode, probe single-target `dev-python/*` + `<pkg>` (`-* <target>`) first via `emerge --pretend` (avoids compiling heavy deps like `pyqt6`/`cython`/`lxml` twice) and automatically fall back to additive `*/* PYTHON_TARGETS: <target>` if unsolvable.
 6. **Notification & AI Repair Guardrails**:
    - Missing optional secrets (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `AI_REPAIR_CMD`, `AI_REPAIR_API_KEY`) must no-op cleanly without failing CI.

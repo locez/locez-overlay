@@ -20,6 +20,7 @@ metadata/autobump.toml + .github/smoke/<cat>/<pn>.sh   (Declarative SSOT)
   ├── plugins/           Bump strategies (pypi, github-release, go/rust/zig-vendor, kernels, apps…)
   ├── deps/              Deterministic Go/Rust/Zig offline ${P}-deps.tar.xz builder & uploader
   ├── builder.py         Gentoo stage3 container script renderer (build-test & overlay health-check)
+  ├── cache.py           Persistent local CI cache eviction & disk-budget pruning (`prune-cache`)
   ├── git_pr.py          Canonical branch / PR / rebase-retry auto-merge / issue-close helper
   ├── notify.py          Deduped GitHub Issue (with structured metadata) & Telegram notifications
   ├── python_compat.py   Gentoo profiles/desc/python_targets.desc sync
@@ -27,7 +28,7 @@ metadata/autobump.toml + .github/smoke/<cat>/<pn>.sh   (Declarative SSOT)
         │
         ▼
 .github/actions/                                        (Shared execution primitives)
-  ├── gentoo-build-test/ Gentoo stage3 runner + daily Portage tree & weekly CI binpkg caches
+  ├── gentoo-build-test/ Gentoo stage3 runner + X64 local `/work` caches (or ephemeral `actions/cache` on ARM64/GitHub-hosted)
   └── ai-repair-flow/    Guarded AI repair → pkgcheck → stage3 → Draft PR (never auto-merges)
         │
         ▼

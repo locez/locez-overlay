@@ -8,6 +8,16 @@ from typing import Any
 from .common import list_release_ebuilds
 from .schema import AutomationConfig, PackageSpec
 
+HEAVY_MEM_PACKAGES: tuple[str, ...] = (
+    "net-libs/webkit-gtk",
+    "dev-qt/qtwebengine",
+    "llvm-core/llvm",
+    "llvm-core/clang",
+    "sys-devel/gcc",
+    "dev-lang/rust",
+    "dev-lang/zig",
+)
+
 
 def resolve_target_atom(cfg: AutomationConfig, pkg: str, *, live: bool = False) -> str:
     if live:
@@ -199,7 +209,7 @@ def _render_portage_bootstrap(
         f"mkdir -p {' '.join(base_dirs)}",
         "",
         "# 1. Configure main gentoo tree, profile + mounted overlay",
-        "if [[ ! -d /var/db/repos/gentoo/metadata ]]; then",
+        'if [[ ! -d /var/db/repos/gentoo/metadata ]] || [[ "${CI_FORCE_TREE_SYNC:-0}" == "1" ]]; then',
         "  emerge-webrsync -q",
         "fi",
         *profile_lines,
@@ -222,6 +232,87 @@ def _render_portage_bootstrap(
     return lines
 
 
+def _render_concurrency_and_cache_setup(*, enable_compiler_caches: bool = True) -> list[str]:
+    """Render concurrency limits, heavy-memory package throttle, and optional ccache/sccache/go-cache setup."""
+    lines: list[str] = [
+        "# Seed pre-fetched distfiles inside container (avoids host UID/portage ownership conflicts)",
+        "if [[ -d /seed-distfiles ]]; then",
+        "  cp -af /seed-distfiles/. /var/cache/distfiles/",
+        "fi",
+        "# Ensure top-level distfiles entries are readable by portage without recursive walk over git3-src",
+        "chown portage:portage /var/cache/distfiles /var/cache/distfiles/git3-src",
+        "find /var/cache/distfiles -maxdepth 1 -type f ! -user portage -exec chown portage:portage {} + 2>/dev/null || true",
+        'NPROC="${CI_MAKE_JOBS:-$(nproc)}"',
+        'LOAD_AVG="${CI_LOAD_AVERAGE:-${NPROC}}"',
+        'EMERGE_JOBS="${CI_EMERGE_JOBS:-2}"',
+        'echo "MAKEOPTS=\\"-j${NPROC} -l${LOAD_AVG}\\"" >> /etc/portage/make.conf',
+        "",
+        "# Throttle memory-heavy C++/toolchain builds on RAM-constrained runners",
+        'if [[ "${CI_HEAVY_MAKE_JOBS:-}" =~ ^[0-9]+$ ]] && [[ "${NPROC}" =~ ^[0-9]+$ ]] && (( CI_HEAVY_MAKE_JOBS > 0 && CI_HEAVY_MAKE_JOBS < NPROC )); then',
+        '  echo "MAKEOPTS=\\"-j${CI_HEAVY_MAKE_JOBS} -l${LOAD_AVG}\\"" > /etc/portage/env/heavy-mem.conf',
+        "  cat > /etc/portage/package.env/00-heavy-mem <<'HEAVYMEM'",
+        *[f"{atom} heavy-mem.conf" for atom in HEAVY_MEM_PACKAGES],
+        "HEAVYMEM",
+        "fi",
+        "",
+        "# Refresh local CI binpkg index if restored from cache or stale index exists",
+        "if [[ -f /var/cache/binpkgs/Packages ]] || find /var/cache/binpkgs -name '*.gpkg.tar' -print -quit 2>/dev/null | grep -q .; then",
+        "  emaint binhost --fix >/dev/null 2>&1 || true",
+        "fi",
+    ]
+    if enable_compiler_caches:
+        lines += [
+            "",
+            "# Optional persistent compiler caches (mounted on self-hosted X64 runners)",
+            'if [[ "${CI_ENABLE_CCACHE:-0}" == "1" ]] && [[ -d /var/cache/ccache ]]; then',
+            "  if ! command -v ccache >/dev/null 2>&1; then",
+            '    emerge --quiet --oneshot --noreplace --usepkg --getbinpkg --usepkgonly --jobs="${EMERGE_JOBS}" --load-average="${LOAD_AVG}" dev-util/ccache || true',
+            "  fi",
+            "  if command -v ccache >/dev/null 2>&1; then",
+            "    chmod a+rwx /var/cache/ccache 2>/dev/null || true",
+            "    cat > /var/cache/ccache/ccache.conf <<CCACHECONF",
+            'max_size = ${CI_CCACHE_MAXSIZE:-50G}',
+            "compression = true",
+            "compression_level = 6",
+            "base_dir = /var/tmp/portage",
+            "hash_dir = false",
+            "sloppiness = locale,time_macros",
+            "umask = 000",
+            "CCACHECONF",
+            "    cat >> /etc/portage/make.conf <<'CCACHEMAKE'",
+            'FEATURES="${FEATURES} ccache"',
+            'CCACHE_DIR="/var/cache/ccache"',
+            "CCACHEMAKE",
+            "  fi",
+            "fi",
+            'if [[ "${CI_ENABLE_SCCACHE:-0}" == "1" ]] && [[ -s /usr/local/bin/sccache ]] && [[ -x /usr/local/bin/sccache ]] && [[ -d /var/cache/sccache ]]; then',
+            '  export SCCACHE_DIR="/var/cache/sccache"',
+            '  export SCCACHE_CACHE_SIZE="${CI_SCCACHE_CACHE_SIZE:-30G}"',
+            '  export SCCACHE_IDLE_TIMEOUT="0"',
+            "  if /usr/local/bin/sccache --start-server >/dev/null 2>&1; then",
+            "    # Guard RUSTC_WRAPPER via bashrc (-s check) so committed hot-scene repair images",
+            "    # (where bind-mounted /usr/local/bin/sccache becomes a 0-byte stub) fall back cleanly to rustc.",
+            "    cat >> /etc/portage/bashrc <<'SCCACHEBASHRC'",
+            'if [[ "${EBUILD_PHASE:-}" == "compile" || "${EBUILD_PHASE:-}" == "test" ]]; then',
+            "  if [[ -s /usr/local/bin/sccache && -x /usr/local/bin/sccache && -d /var/cache/sccache ]]; then",
+            '    export RUSTC_WRAPPER="/usr/local/bin/sccache"',
+            '    export SCCACHE_DIR="/var/cache/sccache"',
+            "  fi",
+            "fi",
+            "SCCACHEBASHRC",
+            "  fi",
+            "fi",
+            'if [[ "${CI_ENABLE_GOCACHE:-0}" == "1" ]] && [[ -d /var/cache/go-build ]]; then',
+            "  cat >> /etc/portage/bashrc <<'GOBASHRC'",
+            'if [[ "${EBUILD_PHASE:-}" == "compile" || "${EBUILD_PHASE:-}" == "test" ]]; then',
+            '  [[ -d /var/cache/go-build ]] && export GOCACHE="/var/cache/go-build"',
+            "fi",
+            "GOBASHRC",
+            "fi",
+        ]
+    return lines
+
+
 def render_container_test_script(
     cfg: AutomationConfig,
     spec: PackageSpec,
@@ -239,7 +330,7 @@ def render_container_test_script(
     # Note: omit explicit --binpkg-respect-use=y (already default for --usepkg/--getbinpkg);
     # passing it explicitly causes Portage to disable --autounmask-use.
     emerge_common_opts = (
-        '--verbose --quiet-build=y --oneshot --jobs="${NPROC}" --load-average="${NPROC}"'
+        '--verbose --quiet-build=y --oneshot --jobs="${EMERGE_JOBS}" --load-average="${LOAD_AVG}"'
         f" --usepkg --usepkg-exclude={shlex.quote(pkg)} --buildpkg-exclude={shlex.quote(pkg)}"
         " --binpkg-changed-deps=y"
     )
@@ -257,19 +348,12 @@ def render_container_test_script(
             "/etc/portage/package.env",
         ),
         make_conf_lines=(
-            'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature buildpkg parallel-fetch parallel-install qa-unresolved-soname-deps"',
+            'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature buildpkg binpkg-multi-instance parallel-fetch parallel-install qa-unresolved-soname-deps"',
             f"PORTAGE_LOGDIR={shlex.quote(log_dir)}",
         ),
     )
+    lines += _render_concurrency_and_cache_setup(enable_compiler_caches=(mode != "dep-resolve"))
     lines += [
-        "chown -R portage:portage /var/cache/distfiles",
-        "NPROC=$(nproc)",
-        'echo "MAKEOPTS=\\"-j${NPROC}\\"" >> /etc/portage/make.conf',
-        "",
-        "# Refresh local CI binpkg index if restored from cache",
-        "if find /var/cache/binpkgs -name '*.gpkg.tar' -print -quit 2>/dev/null | grep -q .; then",
-        "  emaint binhost --fix >/dev/null 2>&1 || true",
-        "fi",
         "",
         "# Accept ** for live ebuilds being tested",
         f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
@@ -317,6 +401,17 @@ def render_container_test_script(
                     "rm -rf /tmp/kconfig-check",
                 ]
 
+    if mode != "dep-resolve":
+        lines += [
+            'if [[ "${CI_ENABLE_CCACHE:-0}" == "1" ]] && command -v ccache >/dev/null 2>&1; then',
+            "  echo '=== [ccache stats] ==='",
+            "  ccache -s || true",
+            "fi",
+            'if [[ "${CI_ENABLE_SCCACHE:-0}" == "1" ]] && [[ -s /usr/local/bin/sccache ]] && [[ -x /usr/local/bin/sccache ]]; then',
+            "  echo '=== [sccache stats] ==='",
+            "  /usr/local/bin/sccache --show-stats || true",
+            "fi",
+        ]
     lines.append(f"echo 'BUILD_TEST_PASSED: {atom}'")
     return "\n".join(lines) + "\n"
 
@@ -450,15 +545,10 @@ def render_repair_container_entrypoint(
                 'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature parallel-fetch parallel-install"',
             ),
         )
+        lines += _render_concurrency_and_cache_setup(enable_compiler_caches=False)
         lines += [
-            "chown -R portage:portage /var/cache/distfiles",
-            "NPROC=$(nproc)",
-            'echo "MAKEOPTS=\\"-j${NPROC}\\"" >> /etc/portage/make.conf',
             f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
             "echo 'FEATURES=\"test\"' > /etc/portage/env/run-tests.conf",
-            "if find /var/cache/binpkgs -name '*.gpkg.tar' -print -quit 2>/dev/null | grep -q .; then",
-            "  emaint binhost --fix >/dev/null 2>&1 || true",
-            "fi",
         ]
         spec = cfg.packages.get(pkg)
         if spec is not None:
@@ -468,7 +558,7 @@ def render_repair_container_entrypoint(
                 if cfg.build.use_binhost
                 else ""
             )
-            emerge_common_opts = f"--verbose --oneshot --jobs=${{NPROC}} --load-average=${{NPROC}} {emerge_binpkg_opts}".strip()
+            emerge_common_opts = f'--verbose --oneshot --jobs="${{EMERGE_JOBS}}" --load-average="${{LOAD_AVG}}" {emerge_binpkg_opts}'.strip()
             lines += _render_target_portage_setup(
                 spec,
                 atom=atom,

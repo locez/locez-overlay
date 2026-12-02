@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .builder import render_container_test_script, render_health_check_script, resolve_target_atom
+from .cache import CachePrunePolicy, prune_local_cache
 from .common import detect_ebuild_arches, get_local_version
 from .context import (
     FailureContext,
@@ -132,6 +133,23 @@ def _cmd_render_health_script(cfg: AutomationConfig, args: argparse.Namespace) -
     out_path.write_text(script, encoding="utf-8")
     out_path.chmod(0o755)
     _emit({"packages": len(cfg.packages), "script": str(out_path)})
+    return 0
+
+
+def _cmd_prune_cache(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    policy = CachePrunePolicy(
+        binpkgs_max_gb=args.binpkgs_max_gb,
+        binpkgs_target_gb=args.binpkgs_target_gb,
+        dead_binpkg_grace_days=args.dead_binpkg_grace_days,
+        distfiles_max_gb=args.distfiles_max_gb,
+        distfiles_target_gb=args.distfiles_target_gb,
+        distfiles_max_age_days=args.distfiles_max_age_days,
+        git_max_age_days=args.git_max_age_days,
+        go_cache_max_gb=args.go_cache_max_gb,
+        go_cache_target_gb=args.go_cache_target_gb,
+    )
+    res = prune_local_cache(Path(args.cache_root), overlay_root=cfg.repo_root, policy=policy)
+    _emit(res, args.result_file)
     return 0
 
 
@@ -615,6 +633,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-attempts", type=int, default=5)
     p.add_argument("--result-file")
     p.set_defaults(func=_cmd_merge_pr)
+
+    p = sub.add_parser("prune-cache", help="Evict stale/over-budget entries from persistent local CI cache")
+    p.add_argument("--cache-root", required=True, help="Root directory of persistent local CI cache")
+    p.add_argument("--binpkgs-max-gb", type=float, default=150.0)
+    p.add_argument("--binpkgs-target-gb", type=float, default=110.0)
+    p.add_argument("--dead-binpkg-grace-days", type=float, default=7.0)
+    p.add_argument("--distfiles-max-gb", type=float, default=120.0)
+    p.add_argument("--distfiles-target-gb", type=float, default=90.0)
+    p.add_argument("--distfiles-max-age-days", type=float, default=60.0)
+    p.add_argument("--git-max-age-days", type=float, default=90.0)
+    p.add_argument("--go-cache-max-gb", type=float, default=5.0)
+    p.add_argument("--go-cache-target-gb", type=float, default=3.0)
+    p.add_argument("--result-file")
+    p.set_defaults(func=_cmd_prune_cache)
 
     return parser
 
