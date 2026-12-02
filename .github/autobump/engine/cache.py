@@ -31,6 +31,7 @@ class CachePrunePolicy:
     go_cache_max_gb: float = 5.0
     go_cache_target_gb: float = 3.0
     min_live_ebuilds: int = _MIN_LIVE_EBUILDS_FOR_DEAD_PRUNE
+    use_ctime: bool = True
 
     def __post_init__(self) -> None:
         numeric_fields = (
@@ -149,43 +150,56 @@ def _is_binpkg_live(cat: str, pn: str, filename: str, live_stems: set[tuple[str,
 
 
 def _prune_binpkgs(
-    binpkg_dir: Path,
+    binpkg_roots: list[Path],
     tree_roots: list[Path],
     policy: CachePrunePolicy,
     now: float,
 ) -> dict[str, Any]:
-    if not binpkg_dir.is_dir():
+    existing_roots = [r for r in binpkg_roots if r.is_dir()]
+    if not existing_roots:
         return {"before_mib": 0.0, "after_mib": 0.0, "deleted_dead": 0, "deleted_lru": 0, "reclaimed_mib": 0.0}
+
+    entries: list[tuple[Path, _FileEntry]] = []
+    other_bytes = 0
+    for root in existing_roots:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            pdir = Path(dirpath)
+            rel_parts = pdir.relative_to(root).parts
+            for name in filenames:
+                fpath = pdir / name
+                if fpath.is_symlink():
+                    continue
+                st = _safe_lstat(fpath)
+                if st is None:
+                    continue
+                if len(rel_parts) in (1, 2) and _strip_binpkg_suffix(name) is not None:
+                    entries.append((root, _FileEntry(path=fpath, size=st.st_size, mtime=max(st.st_mtime, st.st_ctime) if policy.use_ctime else st.st_mtime)))
+                else:
+                    other_bytes += st.st_size
+
+    before_bytes = other_bytes + sum(e.size for _, e in entries)
+    if not entries:
+        return {
+            "before_mib": round(before_bytes / MIB, 1),
+            "after_mib": round(before_bytes / MIB, 1),
+            "deleted_dead": 0,
+            "deleted_lru": 0,
+            "reclaimed_mib": 0.0,
+            "dead_prune_enabled": False,
+        }
 
     live_stems = _collect_live_ebuild_stems(tree_roots)
     enable_dead_prune = len(live_stems) >= policy.min_live_ebuilds
     grace_cutoff = now - policy.dead_binpkg_grace_days * DAY_SECONDS
 
-    entries: list[_FileEntry] = []
-    other_bytes = 0
-    for dirpath, _dirnames, filenames in os.walk(binpkg_dir):
-        pdir = Path(dirpath)
-        rel_parts = pdir.relative_to(binpkg_dir).parts
-        for name in filenames:
-            fpath = pdir / name
-            if fpath.is_symlink():
-                continue
-            st = _safe_lstat(fpath)
-            if st is None:
-                continue
-            if len(rel_parts) in (1, 2) and _strip_binpkg_suffix(name) is not None:
-                entries.append(_FileEntry(path=fpath, size=st.st_size, mtime=st.st_mtime))
-            else:
-                other_bytes += st.st_size
-
-    before_bytes = other_bytes + sum(e.size for e in entries)
     deleted_dead = 0
     deleted_lru = 0
     reclaimed = 0
-    survivors: list[_FileEntry] = []
+    survivors: list[tuple[Path, _FileEntry]] = []
+    remaining_per_root: dict[Path, int] = {r: 0 for r in existing_roots}
 
-    for entry in entries:
-        rel_parts = entry.path.relative_to(binpkg_dir).parts
+    for root, entry in entries:
+        rel_parts = entry.path.relative_to(root).parts
         if (
             len(rel_parts) == 3
             and enable_dead_prune
@@ -199,39 +213,40 @@ def _prune_binpkgs(
                 continue
             except OSError:
                 pass
-        survivors.append(entry)
+        survivors.append((root, entry))
+        remaining_per_root[root] += 1
 
     current_bytes = before_bytes - reclaimed
     max_bytes = int(policy.binpkgs_max_gb * GIB)
     target_bytes = int(policy.binpkgs_target_gb * GIB)
-    remaining_count = len(survivors)
     if current_bytes > max_bytes:
-        survivors.sort(key=lambda e: (e.mtime, str(e.path)))
-        for entry in survivors:
+        survivors.sort(key=lambda item: (item[1].mtime, str(item[1].path)))
+        for root, entry in survivors:
             if current_bytes <= target_bytes:
                 break
             try:
                 entry.path.unlink()
                 deleted_lru += 1
-                remaining_count -= 1
+                remaining_per_root[root] -= 1
                 reclaimed += entry.size
                 current_bytes -= entry.size
             except OSError:
                 continue
 
     if deleted_dead or deleted_lru:
-        if remaining_count == 0:
-            pkg_index = binpkg_dir / "Packages"
-            if pkg_index.is_file() and not pkg_index.is_symlink():
-                idx_st = _safe_lstat(pkg_index)
-                try:
-                    pkg_index.unlink()
-                    if idx_st is not None:
-                        reclaimed += idx_st.st_size
-                        current_bytes -= idx_st.st_size
-                except OSError:
-                    pass
-        _remove_empty_dirs(binpkg_dir)
+        for root in existing_roots:
+            if remaining_per_root[root] == 0:
+                pkg_index = root / "Packages"
+                if pkg_index.is_file() and not pkg_index.is_symlink():
+                    idx_st = _safe_lstat(pkg_index)
+                    try:
+                        pkg_index.unlink()
+                        if idx_st is not None:
+                            reclaimed += idx_st.st_size
+                            current_bytes -= idx_st.st_size
+                    except OSError:
+                        pass
+            _remove_empty_dirs(root)
 
     return {
         "before_mib": round(before_bytes / MIB, 1),
@@ -287,7 +302,9 @@ def _prune_distfiles(
         if item.is_file() and not item.is_symlink():
             st = _safe_lstat(item)
             if st is not None:
-                entries.append(_FileEntry(path=item, size=st.st_size, mtime=st.st_mtime))
+                # wget/fetch preserves upstream Last-Modified in mtime; max(mtime, ctime) tracks local arrival time
+                ts_val = max(st.st_mtime, st.st_ctime) if policy.use_ctime else st.st_mtime
+                entries.append(_FileEntry(path=item, size=st.st_size, mtime=ts_val))
 
     before_bytes = sum(e.size for e in entries)
     age_cutoff = now - policy.distfiles_max_age_days * DAY_SECONDS
@@ -402,14 +419,21 @@ def prune_local_cache(
     policy: CachePrunePolicy | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Prune persistent local CI caches (binpkgs, distfiles, go-build) and report sizes."""
+    """Prune persistent local CI caches (binpkgs + binhost, distfiles, go-build) and report sizes."""
     pol = policy or CachePrunePolicy()
     ts = time.time() if now is None else now
     tree_roots = [cache_root / "gentoo-tree"]
     if overlay_root is not None:
         tree_roots.append(overlay_root)
 
-    binpkgs = _prune_binpkgs(cache_root / "binpkgs", tree_roots, pol, ts)
+    binpkg_roots = [cache_root / "binpkgs"]
+    binhost_dir = cache_root / "binhost"
+    if binhost_dir.is_dir():
+        for repo_dir in sorted(binhost_dir.iterdir()):
+            if repo_dir.is_dir() and not repo_dir.name.startswith("."):
+                binpkg_roots.append(repo_dir)
+
+    binpkgs = _prune_binpkgs(binpkg_roots, tree_roots, pol, ts)
     distfiles = _prune_distfiles(cache_root / "distfiles", pol, ts)
     go_build = _prune_lru_dir(
         cache_root / "go-build",
@@ -418,7 +442,6 @@ def prune_local_cache(
     )
     ccache_mib = round(_dir_size_bytes(cache_root / "ccache") / MIB, 1)
     sccache_mib = round(_dir_size_bytes(cache_root / "sccache") / MIB, 1)
-    tree_mib = round(_dir_size_bytes(cache_root / "gentoo-tree") / MIB, 1)
 
     return {
         "cache_root": str(cache_root),
@@ -428,5 +451,4 @@ def prune_local_cache(
         "go_build": go_build,
         "ccache_mib": ccache_mib,
         "sccache_mib": sccache_mib,
-        "gentoo_tree_mib": tree_mib,
     }

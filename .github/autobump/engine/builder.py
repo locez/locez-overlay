@@ -405,7 +405,7 @@ def render_container_test_script(
         lines += [
             'if [[ "${CI_ENABLE_CCACHE:-0}" == "1" ]] && command -v ccache >/dev/null 2>&1; then',
             "  echo '=== [ccache stats] ==='",
-            "  ccache -s || true",
+            '  CCACHE_DIR="/var/cache/ccache" ccache -s || true',
             "fi",
             'if [[ "${CI_ENABLE_SCCACHE:-0}" == "1" ]] && [[ -s /usr/local/bin/sccache ]] && [[ -x /usr/local/bin/sccache ]]; then',
             "  echo '=== [sccache stats] ==='",

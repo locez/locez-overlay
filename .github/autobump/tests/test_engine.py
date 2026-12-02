@@ -196,6 +196,7 @@ class TestBuilderScripts(unittest.TestCase):
                     self.assertIn(f"--buildpkg-exclude={pkg}", script)
                     self.assertIn("CI_ENABLE_CCACHE", script)
                     self.assertIn("--usepkgonly", script)
+                    self.assertIn('CCACHE_DIR="/var/cache/ccache" ccache -s', script)
                     self.assertIn("base_dir = /var/tmp/portage", script)
                     self.assertIn("hash_dir = false", script)
                     self.assertIn("CI_ENABLE_SCCACHE", script)
@@ -1457,6 +1458,7 @@ class TestLocalCachePrune(unittest.TestCase):
                 binpkgs_target_gb=1.0 / 1024,   # ~1.0 MiB
                 dead_binpkg_grace_days=7.0,
                 min_live_ebuilds=2,
+                use_ctime=False,
             )
             res = prune_local_cache(cache_root, policy=policy, now=now)
             self.assertTrue(res["binpkgs"]["dead_prune_enabled"])
@@ -1520,6 +1522,7 @@ class TestLocalCachePrune(unittest.TestCase):
                 git_max_age_days=90.0,
                 go_cache_max_gb=1.0 / 1024,
                 go_cache_target_gb=0.5 / 1024,
+                use_ctime=False,
             )
             res = prune_local_cache(cache_root, policy=policy, now=now)
             self.assertTrue(layout.exists())
@@ -1563,12 +1566,36 @@ class TestLocalCachePrune(unittest.TestCase):
             pkg_index.write_text("CPV: dev-libs/legacy-1.0\n", encoding="utf-8")
             (binpkgs / "dev-libs" / "ext-link.gpkg.tar").symlink_to(outside)
 
-            policy = CachePrunePolicy(binpkgs_max_gb=0.2 / 1024, binpkgs_target_gb=0.0)
+            policy = CachePrunePolicy(binpkgs_max_gb=0.2 / 1024, binpkgs_target_gb=0.0, use_ctime=False)
             res = prune_local_cache(cache_root, policy=policy, now=now)
             self.assertEqual(res["binpkgs"]["deleted_lru"], 1)
             self.assertFalse(depth1.exists())
             self.assertFalse(pkg_index.exists())
             self.assertTrue(outside.exists())
+
+    def test_ctime_protects_freshly_fetched_old_mtime_and_prunes_binhost(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "cache"
+            # Simulate wget downloading a tarball whose upstream Last-Modified is 120 days old (ctime is now)
+            dist_file = cache_root / "distfiles" / "upstream-old-1.0.tar.xz"
+            dist_file.parent.mkdir(parents=True)
+            dist_file.write_bytes(b"d" * 100_000)
+            old_ts = os.stat(dist_file).st_ctime - 120 * 86400
+            os.utime(dist_file, (old_ts, old_ts))
+
+            # Also seed a binhost/gentoobinhost package to verify binhost shares the binpkg eviction pool
+            bh_pkg = cache_root / "binhost" / "gentoobinhost" / "dev-libs" / "foo" / "foo-1.0-1.gpkg.tar"
+            bh_pkg.parent.mkdir(parents=True)
+            bh_pkg.write_bytes(b"b" * 600_000)
+
+            res = prune_local_cache(
+                cache_root,
+                policy=CachePrunePolicy(binpkgs_max_gb=0.2 / 1024, binpkgs_target_gb=0.0, distfiles_max_age_days=60.0),
+            )
+            self.assertTrue(dist_file.exists())
+            self.assertEqual(res["distfiles"]["deleted_expired"], 0)
+            self.assertFalse(bh_pkg.exists())
+            self.assertEqual(res["binpkgs"]["deleted_lru"], 1)
 
     def test_cli_prune_cache_entrypoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

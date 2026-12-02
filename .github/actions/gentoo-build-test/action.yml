@@ -110,7 +110,7 @@ runs:
 
         if [ "$CACHE_MODE" = "local" ]; then
           CACHE_ROOT="$LOCAL_BASE"
-          for sub in gentoo-tree binpkgs distfiles/git3-src ccache sccache go-build tools; do
+          for sub in gentoo-tree binpkgs binhost distfiles/git3-src ccache sccache go-build tools; do
             if [ ! -d "${CACHE_ROOT}/${sub}" ]; then
               mkdir -p "${CACHE_ROOT}/${sub}" 2>/dev/null || sudo -n mkdir -p "${CACHE_ROOT}/${sub}"
             fi
@@ -294,6 +294,7 @@ runs:
               DOCKER_MOUNTS+=(-v "${{ inputs.distdir }}:/seed-distfiles:ro")
             fi
             DOCKER_MOUNTS+=(
+              -v "${CACHE_ROOT}/binhost:/var/cache/binhost"
               -v "${DISTFILES_DIR}:/var/cache/distfiles"
               -v "${CACHE_ROOT}/ccache:/var/cache/ccache"
               -v "${CACHE_ROOT}/go-build:/var/cache/go-build"
