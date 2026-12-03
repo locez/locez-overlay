@@ -177,7 +177,7 @@ class TestBuilderScripts(unittest.TestCase):
                 self.assertIn("-binpkg-request-signature", script)
                 self.assertIn("buildpkg", script)
                 self.assertIn("binpkg-multi-instance", script)
-                self.assertIn("PROFILE=default/linux/amd64/23.0/desktop", script)
+                self.assertIn("PROFILE=default/linux/amd64/23.0/desktop/systemd", script)
                 self.assertIn('eselect profile set "${PROFILE}"', script)
                 self.assertIn('aarch64) GENTOO_ARCH="arm64"; BINHOST_SUBARCH="arm64" ;;', script)
                 self.assertIn('CONFIG_PROTECT="-*"', script)

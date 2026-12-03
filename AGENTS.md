@@ -246,7 +246,7 @@ Preserve these invariants when editing `.github/autobump/`, `.github/actions/`, 
    - **Never commit `__pycache__/`**: Always run local Python commands with `PYTHONDONTWRITEBYTECODE=1`.
    - **Cloudflare Worker Signing Contract**: If you modify QQ/WPS upstream signing in `engine/plugins/{tencent,cn_apps}.py` or `.github/worker/worker.js`, keep `WPS_SECURITY_KEY` and `QQ_SIGN_API` identical across both and run both `unittest` and `node --test`.
 5. **Portage `stage3` Build Invariants (`engine/builder.py` & `action.yml`)**:
-   - Switch `stage3` profile via `eselect profile set` to `build.profile` (`default/linux/amd64/23.0/desktop`) so GUI/Qt/GTK USE flags (`X`, `opengl`, etc.) resolve cleanly.
+   - Switch `stage3` profile via `eselect profile set` to `build.profile` (`default/linux/amd64/23.0/desktop/systemd`) so GUI/Qt/GTK/systemd USE flags (`X`, `opengl`, `systemd`, etc.) resolve cleanly and match official Gentoo binhost builds.
    - **Never pass `--binpkg-respect-use=y` explicitly**: Portage already enables it by default for `--usepkg`/`--getbinpkg`; passing it explicitly silently disables `--autounmask-use`.
    - Always pass `--autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y` with `CONFIG_PROTECT="-*"` in CI `make.conf`.
    - When `build.test = true`, enable **both** `USE="test"` in `/etc/portage/package.use/10-target` AND `FEATURES="test"` in `/etc/portage/package.env/target`; otherwise Portage skips `test? ( ... )` `BDEPEND`s (e.g. `pytest`) during dependency resolution.

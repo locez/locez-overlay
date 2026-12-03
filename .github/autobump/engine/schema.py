@@ -55,8 +55,8 @@ class OverlayConfig:
 
 @dataclass(frozen=True)
 class BuildDefaults:
-    stage3_image: str = "docker.io/gentoo/stage3:latest"
-    profile: str = "default/linux/amd64/23.0/desktop"
+    stage3_image: str = "docker.io/gentoo/stage3:systemd"
+    profile: str = "default/linux/amd64/23.0/desktop/systemd"
     use_binhost: bool = True
     binhost_uri: str = "https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64/"
 
