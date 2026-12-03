@@ -34,7 +34,9 @@ jobs:
       - name: Install nvchecker in isolated venv
         run: |
           python3 -m venv "${{ runner.temp }}/nv-venv"
-          "${{ runner.temp }}/nv-venv/bin/pip" install --quiet --upgrade "nvchecker>=2.15,<3"
+          # Install all portable nvchecker extras (excluding Arch-only vercmp/pyalpm)
+          "${{ runner.temp }}/nv-venv/bin/pip" install --quiet --upgrade \
+            "nvchecker[pypi,awesomeversion,portage,htmlparser,rpmrepo,jq,git-dulwich,git-pygit2]>=2.15,<3"
           echo "${{ runner.temp }}/nv-venv/bin" >> "$GITHUB_PATH"
 
       - name: Detect outdated packages & ZFS unlock signals

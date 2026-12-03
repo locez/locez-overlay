@@ -754,6 +754,34 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             "before executing resolve-deps with DISTFILES_TOKEN in scope.",
         )
 
+        autobump_yml = (workflows_dir / "autobump.yml").read_text(encoding="utf-8")
+        nv_match = re.search(r"nvchecker\[([^\]]+)\]", autobump_yml)
+        self.assertIsNotNone(
+            nv_match,
+            "CI (autobump.yml): Install nvchecker with its required extras (e.g. nvchecker[pypi,...]) "
+            "instead of bare nvchecker.",
+        )
+        nv_extras = {e.strip().replace("_", "-") for e in nv_match.group(1).split(",")}
+        source_extra_map = {
+            "pypi": "pypi",
+            "htmlparser": "htmlparser",
+            "rpmrepo": "rpmrepo",
+            "jq": "jq",
+            "git_dulwich": "git-dulwich",
+            "git_pygit2": "git-pygit2",
+        }
+        cfg = load_config(REPO_ROOT)
+        for pkg, spec in cfg.packages.items():
+            if spec.detect.get("type") == "nvchecker":
+                needed = source_extra_map.get(spec.detect.get("source", ""))
+                if needed:
+                    self.assertIn(
+                        needed,
+                        nv_extras,
+                        f"CI (autobump.yml): {pkg} uses nvchecker source={spec.detect['source']!r}, "
+                        f"which requires extra {needed!r} in nvchecker[...].",
+                    )
+
     def test_publish_pr_and_merge_pr_flow(self) -> None:
         from unittest.mock import patch
 
