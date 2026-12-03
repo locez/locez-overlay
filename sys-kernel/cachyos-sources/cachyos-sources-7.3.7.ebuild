@@ -5,14 +5,14 @@ EAPI=8
 
 ETYPE="sources"
 K_WANT_GENPATCHES="base extras"
-K_GENPATCHES_VER="8"
+K_GENPATCHES_VER="9"
 K_SECURITY_UNSUPPORTED="1"
 
 inherit check-reqs kernel-2
 detect_version
 detect_arch
 
-CACHYOS_RELEASE="3"
+CACHYOS_RELEASE="2"
 CACHYOS_SERIES="${KV_MAJOR}.${KV_MINOR}"
 CACHYOS_SRC="cachyos-${PV}-${CACHYOS_RELEASE}"
 CACHYOS_PATCH_URI="https://raw.githubusercontent.com/CachyOS/kernel-patches/master/${CACHYOS_SERIES}"
