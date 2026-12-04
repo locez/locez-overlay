@@ -9,9 +9,9 @@ COMPAT_DIR="/usr/share/steam/compatibilitytools.d/proton-ge-${MY_PV}"
 
 DESCRIPTION="GE-Proton compatibility tool for Steam Play (prebuilt x86_64 distribution)"
 HOMEPAGE="https://github.com/GloriousEggroll/proton-ge-custom"
-SRC_URI="https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton${MY_PV}/GE-Proton${MY_PV}.tar.gz"
+SRC_URI="https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton${MY_PV}/GE-Proton${MY_PV}-x86_64.tar.gz"
 
-S="${WORKDIR}/GE-Proton${MY_PV}"
+S="${WORKDIR}/GE-Proton${MY_PV}-x86_64"
 
 LICENSE="Proton OFL-1.1 AOM-Patent-1.0"
 SLOT="${PV}"
