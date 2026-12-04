@@ -249,25 +249,39 @@ class TestBuilderScripts(unittest.TestCase):
 
 class TestRetentionAndKernelHelpers(unittest.TestCase):
     def test_zfs_guard_keeps_last_compatible_kernel(self) -> None:
-        eb_736 = REPO_ROOT / "sys-kernel/xanmod-sources/xanmod-sources-7.3.6.ebuild"
-        eb_725 = REPO_ROOT / "sys-kernel/xanmod-sources/xanmod-sources-7.2.5.ebuild"
-        self.assertTrue(ebuild_forbids_zfs(eb_736.read_text(encoding="utf-8")))
-        self.assertFalse(ebuild_forbids_zfs(eb_725.read_text(encoding="utf-8")))
-        self.assertTrue(ebuild_supports_zfs("7.2.5", eb_725.read_text(encoding="utf-8"), "7.2"))
-        self.assertFalse(ebuild_supports_zfs("7.3.6", eb_736.read_text(encoding="utf-8"), "7.2"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "sys-kernel/xanmod-sources"
+            pdir.mkdir(parents=True)
+            eb_736 = pdir / "xanmod-sources-7.3.6.ebuild"
+            eb_725 = pdir / "xanmod-sources-7.2.5.ebuild"
+            txt_736 = 'EAPI=8\nIUSE="zfs"\nREQUIRED_USE="!zfs"\n'
+            txt_725 = 'EAPI=8\nIUSE="zfs"\n'
+            eb_736.write_text(txt_736, encoding="utf-8")
+            eb_725.write_text(txt_725, encoding="utf-8")
 
-        # Dropping 7.3.6 when 7.2.5 exists -> safe (keep=False)
-        self.assertFalse(must_keep_for_zfs(REPO_ROOT, "sys-kernel/xanmod-sources", eb_736, "7.3.7", eb_736.read_text(), "7.2"))
-        # Dropping 7.2.5 for a !zfs 7.3.7 -> MUST KEEP 7.2.5 (keep=True)
-        self.assertTrue(must_keep_for_zfs(REPO_ROOT, "sys-kernel/xanmod-sources", eb_725, "7.3.7", eb_736.read_text(), "7.2"))
-        # Replacing 7.2.5 with a ZFS-compatible 7.2.15 -> safe (keep=False)
-        self.assertFalse(must_keep_for_zfs(REPO_ROOT, "sys-kernel/xanmod-sources", eb_725, "7.2.15", eb_725.read_text(), "7.2"))
+            self.assertTrue(ebuild_forbids_zfs(txt_736))
+            self.assertFalse(ebuild_forbids_zfs(txt_725))
+            self.assertTrue(ebuild_supports_zfs("7.2.5", txt_725, "7.2"))
+            self.assertFalse(ebuild_supports_zfs("7.3.6", txt_736, "7.2"))
+
+            # Dropping 7.3.6 when 7.2.5 exists -> safe (keep=False)
+            self.assertFalse(must_keep_for_zfs(root, "sys-kernel/xanmod-sources", eb_736, "7.3.7", txt_736, "7.2"))
+            # Dropping 7.2.5 for a !zfs 7.3.7 -> MUST KEEP 7.2.5 (keep=True)
+            self.assertTrue(must_keep_for_zfs(root, "sys-kernel/xanmod-sources", eb_725, "7.3.7", txt_736, "7.2"))
+            # Replacing 7.2.5 with a ZFS-compatible 7.2.15 -> safe (keep=False)
+            self.assertFalse(must_keep_for_zfs(root, "sys-kernel/xanmod-sources", eb_725, "7.2.15", txt_725, "7.2"))
 
     def test_extract_filesdir_patches(self) -> None:
-        pdir = REPO_ROOT / "sys-kernel/xanmod-sources"
-        eb = pdir / "xanmod-sources-7.3.6.ebuild"
-        patches = _extract_filesdir_patches(eb.read_text(encoding="utf-8"), pdir, "xanmod-sources", "7.3.6")
-        self.assertEqual([p.name for p in patches], ["xanmod-sources-7.2-x86-native-cache-shift.patch"])
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "sys-kernel/xanmod-sources"
+            files_dir = pdir / "files"
+            files_dir.mkdir(parents=True)
+            patch_name = "xanmod-sources-7.2-x86-native-cache-shift.patch"
+            (files_dir / patch_name).write_text("--- a/x\n+++ b/x\n", encoding="utf-8")
+            eb_text = 'EAPI=8\nsrc_prepare() {\n\teapply "${FILESDIR}/${PN}-7.2-x86-native-cache-shift.patch"\n}\n'
+            patches = _extract_filesdir_patches(eb_text, pdir, "xanmod-sources", "7.3.6")
+            self.assertEqual([p.name for p in patches], [patch_name])
 
     def test_version_key_ordering(self) -> None:
         self.assertLess(version_key("7.2.5"), version_key("7.2.15"))
