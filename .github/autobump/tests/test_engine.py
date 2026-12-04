@@ -187,6 +187,11 @@ class TestBuilderScripts(unittest.TestCase):
                 self.assertNotIn('MAKEOPTS="-j$(nproc)"', script)
                 self.assertIn('CI_FORCE_TREE_SYNC', script)
                 self.assertIn("net-libs/webkit-gtk heavy-mem.conf", script)
+                self.assertIn("/sys/fs/cgroup/memory.max", script)
+                self.assertIn('NINJAOPTS="-j${HEAVY_JOBS} -l${HEAVY_JOBS}"', script)
+                self.assertIn('CMAKE_BUILD_PARALLEL_LEVEL="${HEAVY_JOBS}"', script)
+                self.assertIn('CARGO_BUILD_JOBS="${HEAVY_JOBS}"', script)
+                self.assertIn('CXXFLAGS="\\${CXXFLAGS} -O1 -g0"', script)
                 self.assertNotIn("chown -R portage:portage /var/cache/distfiles", script)
                 self.assertIn("cp -af /seed-distfiles/. /var/cache/distfiles/", script)
                 self.assertIn("chown portage:portage /var/cache/distfiles /var/cache/distfiles/git3-src", script)
@@ -200,9 +205,14 @@ class TestBuilderScripts(unittest.TestCase):
                     self.assertIn("base_dir = /var/tmp/portage", script)
                     self.assertIn("hash_dir = false", script)
                     self.assertIn("CI_ENABLE_SCCACHE", script)
-                    self.assertIn("[[ -s /usr/local/bin/sccache && -x /usr/local/bin/sccache && -d /var/cache/sccache ]]", script)
+                    self.assertIn("chown portage:portage /var/cache/sccache", script)
+                    self.assertIn('su -s /bin/bash portage -c "HOME=/var/tmp/portage SCCACHE_DIR=/var/cache/sccache', script)
+                    self.assertIn('[[ "$(id -un)" == "portage" ]] && [[ -s /usr/local/bin/sccache && -x /usr/local/bin/sccache && -d /var/cache/sccache ]]', script)
                     self.assertIn('export RUSTC_WRAPPER="/usr/local/bin/sccache"', script)
+                    self.assertIn("su -s /bin/bash portage -c 'HOME=/var/tmp/portage SCCACHE_DIR=/var/cache/sccache /usr/local/bin/sccache --show-stats'", script)
                     self.assertIn("CI_ENABLE_GOCACHE", script)
+                    self.assertIn("chown portage:portage /var/cache/go-build", script)
+                    self.assertIn("chmod a+rwx /var/cache/go-build", script)
                 if spec.build.mode == "emerge-full" and spec.build.test:
                     self.assertIn(f"echo '{pkg}", script)
                     self.assertIn("test", script.split("/etc/portage/package.use/10-target")[0].splitlines()[-1])
@@ -860,6 +870,43 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             self.assertEqual(draft_res["status"], "opened")
             self.assertTrue(any("--draft" in c for c in commands))
             self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in commands))
+
+            # Transient TLS timeout on gh pr create retries and recovers even if create succeeded server-side
+            create_calls = {"n": 0}
+
+            def flaky_create_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[:3] == ["git", "diff", "--cached"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                if cmd[:3] == ["gh", "pr", "list"]:
+                    body = '[{"number": 99, "url": "https://github.com/org/test/pull/99"}]' if create_calls["n"] >= 2 else "[]"
+                    return subprocess.CompletedProcess(cmd, 0, body, "")
+                if cmd[:3] == ["gh", "pr", "create"]:
+                    create_calls["n"] += 1
+                    if create_calls["n"] == 1:
+                        return subprocess.CompletedProcess(
+                            cmd, 1, "", 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout'
+                        )
+                    return subprocess.CompletedProcess(
+                        cmd, 1, "", 'a pull request for branch "autobump/cat-demo" already exists'
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch("engine.git_pr.run", side_effect=flaky_create_run),
+                patch("engine.git_pr.time.sleep") as retry_sleep,
+            ):
+                recovered = publish_pr(
+                    cfg,
+                    pkg="cat/demo",
+                    branch="autobump/cat-demo",
+                    commit_message="cat/demo: bump 0.9 -> 1.0",
+                    pr_title="cat/demo: bump 0.9 -> 1.0",
+                    pr_body="body",
+                )
+            self.assertEqual(recovered["status"], "opened")
+            self.assertEqual(recovered["pr_num"], "99")
+            self.assertEqual(create_calls["n"], 2)
+            retry_sleep.assert_called_once_with(3)
 
             # Direct merge_pr exhaustion raises BumpError
             with (

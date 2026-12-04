@@ -16,6 +16,68 @@ from .schema import AutomationConfig
 BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 
+_TRANSIENT_NETWORK_MARKERS: tuple[str, ...] = (
+    "tls handshake timeout",
+    "timeout",
+    "timed out",
+    "connection reset",
+    "unexpected eof",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "temporarily unavailable",
+    "could not resolve host",
+    "error connecting to api.github.com",
+)
+
+
+def _is_transient_network_error(text: str) -> bool:
+    low = text.lower()
+    return any(marker in low for marker in _TRANSIENT_NETWORK_MARKERS)
+
+
+def _run_with_retry(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    max_attempts: int = 4,
+    check: bool = True,
+) -> Any:
+    """Run a git/gh network command with backoff retries on transient network/5xx errors."""
+    last = None
+    for attempt in range(1, max_attempts + 1):
+        res = run(cmd, cwd=cwd, check=False)
+        last = res
+        if res.returncode == 0:
+            return res
+        detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+        if attempt < max_attempts and _is_transient_network_error(detail):
+            time.sleep(attempt * 3)
+            continue
+        break
+    assert last is not None
+    if check and last.returncode != 0:
+        detail = (last.stderr or last.stdout or "").strip()
+        raise BumpError(f"Command failed ({last.returncode}): {' '.join(cmd)}\n{detail[-2000:]}")
+    return last
+
+
+def _find_open_pr(branch: str, cwd: Path) -> tuple[str, str]:
+    pr_list = _run_with_retry(
+        ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number,url"],
+        cwd=cwd,
+        check=False,
+    )
+    if pr_list.returncode == 0 and pr_list.stdout.strip():
+        items = json.loads(pr_list.stdout)
+        if items:
+            return str(items[0].get("number", "")), str(items[0].get("url", ""))
+    return "", ""
+
 
 def _ensure_bot_identity(repo_root: Path) -> None:
     run(["git", "config", "user.name", BOT_NAME], cwd=repo_root)
@@ -135,24 +197,13 @@ def publish_pr(
         return {"status": "no_changes", "pkg": pkg, "branch": branch, "base": base, "pr_num": "", "pr_url": ""}
 
     run(["git", "commit", "-m", commit_message], cwd=repo_root)
-    run(["git", "push", "--force", "origin", branch], cwd=repo_root)
+    _run_with_retry(["git", "push", "--force", "origin", branch], cwd=repo_root)
 
-    pr_list = run(
-        ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number,url"],
-        cwd=repo_root,
-        check=False,
-    )
-    pr_num = ""
-    pr_url = ""
-    if pr_list.returncode == 0 and pr_list.stdout.strip():
-        items = json.loads(pr_list.stdout)
-        if items:
-            pr_num = str(items[0].get("number", ""))
-            pr_url = str(items[0].get("url", ""))
+    pr_num, pr_url = _find_open_pr(branch, repo_root)
 
     if pr_num:
         if not keep_pr_metadata:
-            run(["gh", "pr", "edit", pr_num, "--title", pr_title, "--body", pr_body], cwd=repo_root)
+            _run_with_retry(["gh", "pr", "edit", pr_num, "--title", pr_title, "--body", pr_body], cwd=repo_root)
         if not pr_url:
             server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
             repo = os.environ.get("GITHUB_REPOSITORY") or cfg.overlay.repository
@@ -161,9 +212,17 @@ def publish_pr(
         cmd = ["gh", "pr", "create", "--base", base, "--head", branch, "--title", pr_title, "--body", pr_body]
         if draft:
             cmd.insert(3, "--draft")
-        created = run(cmd, cwd=repo_root)
-        pr_url = created.stdout.strip().splitlines()[-1].strip()
-        pr_num = _extract_pr_number(pr_url)
+        try:
+            created = _run_with_retry(cmd, cwd=repo_root)
+            pr_url = created.stdout.strip().splitlines()[-1].strip()
+            pr_num = _extract_pr_number(pr_url)
+        except BumpError as exc:
+            # Recover if an earlier timed-out create actually succeeded on GitHub
+            if "already exists" not in str(exc).lower():
+                raise
+            pr_num, pr_url = _find_open_pr(branch, repo_root)
+            if not pr_num:
+                raise
 
     if auto_merge and not draft:
         resolved_comment = close_comment.replace("{pr_num}", pr_num) if close_comment else ""
