@@ -7,7 +7,7 @@ DISTUTILS_EXT=1
 DISTUTILS_USE_PEP517=scikit-build-core
 PYTHON_COMPAT=( python3_{13..15} )
 
-inherit desktop distutils-r1 git-r3 xdg
+inherit desktop distutils-r1 git-r3 optfeature xdg
 
 DESCRIPTION="B站弹幕阅读器 - 一个可以在游戏全屏时显示弹幕的Qt应用程序"
 HOMEPAGE="https://github.com/locez/bilihud"
@@ -61,4 +61,9 @@ python_install_all() {
 python_test() {
 	local -x QT_QPA_PLATFORM=offscreen
 	epytest
+}
+
+pkg_postinst() {
+	xdg_pkg_postinst
+	optfeature "OBS Studio WebSocket integration" "media-video/obs-studio[websocket]"
 }
