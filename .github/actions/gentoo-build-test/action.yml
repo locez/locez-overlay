@@ -34,6 +34,10 @@ inputs:
     description: "Optional local Docker image tag to commit on build failure (e.g. ai-repair-scene-cat-pn)"
     required: false
     default: ""
+  timeout-minutes:
+    description: "Inner container execution timeout in minutes (fires before GitHub step timeout so cleanup & log sanitization always complete)"
+    required: false
+    default: "60"
 
 outputs:
   failure-image:
@@ -324,15 +328,22 @@ runs:
 
         SAVE_IMG="${{ inputs.save-failure-image }}"
         FAILURE_IMG_OUT=""
+        TIMEOUT_MIN="${{ inputs.timeout-minutes }}"
+        TIMEOUT_SEC="$(( ${TIMEOUT_MIN:-60} * 60 ))"
 
         set +e
         if [ -n "$SAVE_IMG" ] && [ "$MODE" = "build-test" ]; then
-          docker run --name "$CNAME" \
-            "${DOCKER_ENVS[@]}" \
-            "${DOCKER_MOUNTS[@]}" \
-            "$IMAGE" \
-            bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
+          timeout --signal=TERM --kill-after=30 "$TIMEOUT_SEC" \
+            docker run --name "$CNAME" \
+              "${DOCKER_ENVS[@]}" \
+              "${DOCKER_MOUNTS[@]}" \
+              "$IMAGE" \
+              bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
           DOCKER_EXIT="${PIPESTATUS[0]}"
+          if [ "$DOCKER_EXIT" -eq 124 ] || [ "$DOCKER_EXIT" -eq 137 ] || [ "$DOCKER_EXIT" -eq 143 ]; then
+            echo "::error::Gentoo stage3 container timed out after ${TIMEOUT_MIN}m; stopping ${CNAME}..."
+            docker stop -t 15 "$CNAME" >/dev/null 2>&1 || true
+          fi
           if [ "$DOCKER_EXIT" -ne 0 ]; then
             docker rmi -f "$SAVE_IMG" >/dev/null 2>&1 || true
             if docker commit "$CNAME" "$SAVE_IMG" >/dev/null 2>&1; then
@@ -342,12 +353,18 @@ runs:
           fi
           docker rm -f "$CNAME" >/dev/null 2>&1 || true
         else
-          docker run --rm --name "$CNAME" \
-            "${DOCKER_ENVS[@]}" \
-            "${DOCKER_MOUNTS[@]}" \
-            "$IMAGE" \
-            bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
+          timeout --signal=TERM --kill-after=30 "$TIMEOUT_SEC" \
+            docker run --rm --name "$CNAME" \
+              "${DOCKER_ENVS[@]}" \
+              "${DOCKER_MOUNTS[@]}" \
+              "$IMAGE" \
+              bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
           DOCKER_EXIT="${PIPESTATUS[0]}"
+          if [ "$DOCKER_EXIT" -eq 124 ] || [ "$DOCKER_EXIT" -eq 137 ] || [ "$DOCKER_EXIT" -eq 143 ]; then
+            echo "::error::Gentoo stage3 container timed out after ${TIMEOUT_MIN}m; stopping ${CNAME}..."
+            docker stop -t 15 "$CNAME" >/dev/null 2>&1 || true
+            docker rm -f "$CNAME" >/dev/null 2>&1 || true
+          fi
         fi
         set -e
         echo "failure_image=${FAILURE_IMG_OUT}" >> "$GITHUB_OUTPUT"

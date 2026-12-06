@@ -321,30 +321,17 @@ runs:
       shell: bash
       run: docker rmi -f "${{ inputs.failure-image }}" >/dev/null 2>&1 || true
 
-    - name: Round 1 — Verify AI patch with pkgcheck
+    - name: Round 1 — Verify AI patch with pkgcheck (arch-aware, captures exact output)
       id: ai_pkgcheck_1
       if: steps.ai_run_1.outputs.status == 'patched'
       continue-on-error: true
-      uses: pkgcore/pkgcheck-action@v1
-      with:
-        args: --exit error ${{ inputs.package }}
-
-    - name: Round 1 — Capture exact pkgcheck output on failure
-      if: steps.ai_run_1.outputs.status == 'patched' && steps.ai_pkgcheck_1.outcome != 'success'
       shell: bash
       run: |
-        mkdir -p "${{ inputs.log-dir }}"
-        TREE_MOUNT=()
-        if [ -d "${{ steps.cold_cache.outputs.tree_dir }}/metadata" ]; then
-          TREE_MOUNT=(-v "${{ steps.cold_cache.outputs.tree_dir }}:/var/db/repos/gentoo:ro")
-        fi
-        docker run --rm --entrypoint pkgcheck \
-          -v "${{ github.workspace }}:/overlay:ro" \
-          "${TREE_MOUNT[@]}" \
-          -w /overlay \
-          ghcr.io/pkgcore/pkgcheck:latest \
-          scan --color n --exit error "${{ inputs.package }}" \
-          > "${{ inputs.log-dir }}/round1-pkgcheck.log" 2>&1 || true
+        bash "${{ github.action_path }}/run-pkgcheck.sh" \
+          "${{ inputs.package }}" \
+          "${{ inputs.log-dir }}/round1-pkgcheck.log" \
+          "${{ steps.cold_cache.outputs.tree_dir }}" \
+          "${{ steps.gate.outputs.stage3_image }}"
 
     - name: Round 1 — Verify AI patch in clean Gentoo stage3
       id: ai_build_1
@@ -437,13 +424,17 @@ runs:
       shell: bash
       run: docker rmi -f "${{ steps.ai_build_1.outputs.failure-image }}" >/dev/null 2>&1 || true
 
-    - name: Round 2 — Verify updated AI patch with pkgcheck
+    - name: Round 2 — Verify updated AI patch with pkgcheck (arch-aware)
       id: ai_pkgcheck_2
       if: steps.ai_run_2.outputs.status == 'patched'
       continue-on-error: true
-      uses: pkgcore/pkgcheck-action@v1
-      with:
-        args: --exit error ${{ inputs.package }}
+      shell: bash
+      run: |
+        bash "${{ github.action_path }}/run-pkgcheck.sh" \
+          "${{ inputs.package }}" \
+          "${{ inputs.log-dir }}/round2-pkgcheck.log" \
+          "${{ steps.cold_cache.outputs.tree_dir }}" \
+          "${{ steps.gate.outputs.stage3_image }}"
 
     - name: Round 2 — Verify updated AI patch in clean Gentoo stage3
       id: ai_build_2

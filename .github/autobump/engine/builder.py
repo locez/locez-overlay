@@ -179,6 +179,7 @@ def _render_portage_bootstrap(
             "[gentoobinhost]",
             "priority = 1",
             "sync-uri = ${BINHOST_URI}",
+            "verify-signature = false",
             "BINHOST",
         ]
 
@@ -384,7 +385,7 @@ def render_container_test_script(
             "/etc/portage/package.env",
         ),
         make_conf_lines=(
-            'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature -parallel-fetch buildpkg binpkg-multi-instance parallel-install qa-unresolved-soname-deps"',
+            'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature binpkg-ignore-signature -gpg-keepalive -parallel-fetch buildpkg binpkg-multi-instance parallel-install qa-unresolved-soname-deps"',
             f"PORTAGE_LOGDIR={shlex.quote(log_dir)}",
         ),
     )
@@ -395,13 +396,15 @@ def render_container_test_script(
         f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
         "echo 'FEATURES=\"test\"' > /etc/portage/env/run-tests.conf",
         "",
-        "# Capture temp build.log and emerge-fetch.log into mounted log_dir on failure",
-        "trap '",
+        "# Capture temp build.log, emerge-fetch.log, and process tree into mounted log_dir on failure or timeout",
+        "capture_diag_logs() {",
         "  for f in /var/tmp/portage/*/*/temp/build.log; do",
         f'    [[ -f "$f" ]] && cp -a "$f" {shlex.quote(log_dir)}/build.log || true',
         "  done",
         f'  [[ -f /var/log/emerge-fetch.log ]] && cp -a /var/log/emerge-fetch.log {shlex.quote(log_dir)}/emerge-fetch.log || true',
-        "' ERR",
+        "}",
+        "trap 'capture_diag_logs' ERR",
+        f"trap 'ps auxf > {shlex.quote(log_dir)}/timeout-ps.log 2>&1 || true; capture_diag_logs; exit 143' TERM INT",
     ]
 
     if mode == "dep-resolve":
@@ -467,7 +470,7 @@ def render_health_check_script(
         cfg,
         overlay_mount=overlay_mount,
         log_dir=log_dir,
-        make_conf_lines=('FEATURES="${FEATURES} -binpkg-request-signature"',),
+        make_conf_lines=('FEATURES="${FEATURES} -binpkg-request-signature binpkg-ignore-signature -gpg-keepalive"',),
     )
     lines += [
         "FAILURES=()",
@@ -594,7 +597,7 @@ def render_repair_container_entrypoint(
                 "/etc/portage/package.env",
             ),
             make_conf_lines=(
-                'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature -parallel-fetch parallel-install"',
+                'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature binpkg-ignore-signature -gpg-keepalive -parallel-fetch parallel-install"',
             ),
         )
         lines += _render_concurrency_and_cache_setup(enable_compiler_caches=False)

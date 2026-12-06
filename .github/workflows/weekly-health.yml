@@ -36,6 +36,7 @@ jobs:
         with:
           mode: health-check
           log-dir: ${{ runner.temp }}/health-logs
+          timeout-minutes: "30"
 
       - name: Auto-close stale overlay health issue on success
         if: steps.health.outcome == 'success'
@@ -234,6 +235,7 @@ jobs:
           live: "true"
           log-dir: ${{ runner.temp }}/live-logs
           save-failure-image: ai-repair-scene-${{ matrix.slug }}-live-${{ matrix.arch }}
+          timeout-minutes: "60"
 
       - name: Auto-close stale 9999 live failure issue on success
         if: steps.test.outcome == 'success'

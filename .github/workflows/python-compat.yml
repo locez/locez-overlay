@@ -91,6 +91,7 @@ jobs:
           python-target: ${{ matrix.max_target }}
           log-dir: ${{ runner.temp }}/py-build-logs
           save-failure-image: ai-repair-scene-${{ matrix.slug }}-pycompat
+          timeout-minutes: "135"
 
       - name: Publish PR and apply merge policy
         id: pr
