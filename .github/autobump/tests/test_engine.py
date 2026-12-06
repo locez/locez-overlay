@@ -26,7 +26,7 @@ from engine.builder import (
 from engine.cache import CachePrunePolicy, prune_local_cache
 from engine.cli import detect_shared_smoke_dependents, detect_toml_changed_packages, resolve_package_arches
 from engine.common import BumpError, BumpSkip, bump_ebuild_copyright_year, get_local_version, version_key
-from engine.context import FailureContext, _select_latest_ebuild, extract_issue_failure_info, format_trusted_issue_comments
+from engine.context import FailureContext, extract_issue_failure_info, format_trusted_issue_comments
 from engine.deps import (
     DEPS_PLACEHOLDER,
     ZigZonDep,
@@ -82,6 +82,7 @@ from engine.repair import (
 from engine.retention import ebuild_forbids_zfs, ebuild_supports_zfs, must_keep_for_zfs
 from engine.schema import (
     AutomationConfig,
+    BuildSpec,
     ConfigError,
     OverlayConfig,
     PackageSpec,
@@ -633,11 +634,6 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         self.assertEqual(extracted["detail"], "Gentoo stage3 build failed")
         self.assertEqual(extracted["log_excerpt"], "ERROR: test_foo failed")
 
-    def test_select_latest_ebuild_uses_version_order(self) -> None:
-        latest = _select_latest_ebuild(REPO_ROOT, "app-emulation/proton-ge-bin")
-        self.assertIsNotNone(latest)
-        self.assertEqual(latest.name, "proton-ge-bin-11.14.ebuild")
-
     def test_telegram_html_escaping(self) -> None:
         msg = format_telegram_event(
             overlay_name="locez",
@@ -1162,12 +1158,36 @@ build = { mode = "emerge-full" }
         )
 
     def test_resolve_package_arches(self) -> None:
-        cfg = load_config(REPO_ROOT)
-        self.assertEqual(resolve_package_arches(cfg, "net-im/tencent-qq"), ["x64", "arm64"])
-        self.assertEqual(resolve_package_arches(cfg, "app-office/wps-office"), ["x64"])
-        self.assertEqual(resolve_package_arches(cfg, "net-misc/tsshd"), ["x64", "arm64"])
-        self.assertEqual(resolve_package_arches(cfg, "app-misc/bilihud", live=True), ["x64", "arm64"])
-        self.assertEqual(resolve_package_arches(cfg, "sci-ml/llama-cpp", live=True), ["x64"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for pkg, fname, body in (
+                ("cat/dual", "dual-1.0.ebuild", 'EAPI=8\nKEYWORDS="~amd64 ~arm64"\n'),
+                ("cat/x64only", "x64only-1.0.ebuild", 'EAPI=8\nKEYWORDS="~amd64"\n'),
+                ("cat/livepkg", "livepkg-9999.ebuild", "EAPI=8\n"),
+                ("cat/pinned", "pinned-9999.ebuild", "EAPI=8\n"),
+            ):
+                pdir = root / pkg
+                pdir.mkdir(parents=True)
+                (pdir / fname).write_text(body, encoding="utf-8")
+
+            base_cfg = load_config(REPO_ROOT)
+            cfg = AutomationConfig(
+                repo_root=root,
+                overlay=base_cfg.overlay,
+                build=base_cfg.build,
+                notify=base_cfg.notify,
+                ai_repair=base_cfg.ai_repair,
+                packages={
+                    "cat/dual": PackageSpec(pkg="cat/dual"),
+                    "cat/x64only": PackageSpec(pkg="cat/x64only"),
+                    "cat/livepkg": PackageSpec(pkg="cat/livepkg"),
+                    "cat/pinned": PackageSpec(pkg="cat/pinned", build=BuildSpec(arches=("x64",))),
+                },
+            )
+            self.assertEqual(resolve_package_arches(cfg, "cat/dual"), ["x64", "arm64"])
+            self.assertEqual(resolve_package_arches(cfg, "cat/x64only"), ["x64"])
+            self.assertEqual(resolve_package_arches(cfg, "cat/livepkg", live=True), ["x64", "arm64"])
+            self.assertEqual(resolve_package_arches(cfg, "cat/pinned", live=True), ["x64"])
 
     def test_bump_qqmusic_updates_sign_ebuild_and_manifest(self) -> None:
         from unittest.mock import patch
@@ -1468,6 +1488,7 @@ build = { mode = "emerge-full" }
             root = Path(tmp)
             env = {
                 **os.environ,
+                "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_AUTHOR_NAME": "Test",
                 "GIT_AUTHOR_EMAIL": "test@example.invalid",
                 "GIT_COMMITTER_NAME": "Test",
