@@ -6,11 +6,11 @@
 		<name>Locez</name>
 	</maintainer>
 	<use>
-		<flag name="bwrap">Use <pkg>sys-apps/bubblewrap</pkg> to prevent private information leakage</flag>
-		<flag name="system-libssh2">Use <pkg>net-libs/libssh2</pkg> instead of shipped libs.</flag>
-		<flag name="system-fdk-aac">Use <pkg>media-libs/fdk-aac</pkg> instead of shipped libs.</flag>
-		<flag name="system-openh264">Use <pkg>media-libs/openh264</pkg> instead of shipped libs.</flag>
-		<flag name="system-zlib">Use <pkg>virtual/zlib</pkg> instead of shipped libs.</flag>
-		<flag name="gnome">Supporting screenshot when using GNOME</flag>
+		<flag name="bwrap">Isolate QQ inside a <pkg>sys-apps/bubblewrap</pkg> sandbox to limit filesystem and device exposure</flag>
+		<flag name="gnome">Install <pkg>dev-libs/gjs</pkg> for screenshot support under GNOME</flag>
+		<flag name="system-fdk-aac">Use system <pkg>media-libs/fdk-aac</pkg> instead of the bundled copy</flag>
+		<flag name="system-libssh2">Use system <pkg>net-libs/libssh2</pkg> instead of the bundled copy</flag>
+		<flag name="system-openh264">Use system <pkg>media-libs/openh264</pkg> instead of the bundled copy</flag>
+		<flag name="system-zlib">Use system <pkg>virtual/zlib</pkg> instead of the bundled copy</flag>
 	</use>
 </pkgmetadata>
