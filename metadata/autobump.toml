@@ -143,20 +143,6 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin", use = ["-gui"] }
 
-[packages."media-libs/libdicom"]
-detect = { type = "nvchecker", source = "github", github = "ImagingDataCommons/libdicom", use_latest_release = true, prefix = "v" }
-strategy = { type = "github-release", url_template = "https://github.com/ImagingDataCommons/libdicom/releases/download/v{ver}/libdicom-{ver}.tar.xz", dist_template = "libdicom-{ver}.tar.xz" }
-retention = { type = "replace" }
-policy = "auto-merge"
-build = { mode = "emerge-full", test = true }
-
-[packages."media-libs/openslide"]
-detect = { type = "nvchecker", source = "github", github = "openslide/openslide", use_latest_release = true, prefix = "v" }
-strategy = { type = "github-release", url_template = "https://github.com/openslide/openslide/releases/download/v{ver}/openslide-{ver}.tar.xz", dist_template = "openslide-{ver}.tar.xz" }
-retention = { type = "replace" }
-policy = "auto-merge"
-build = { mode = "emerge-full", test = false }
-
 [packages."media-sound/cider"]
 detect = { type = "nvchecker", source = "regex", url = "https://repo.cider.sh/apt/pool/main/", regex = 'cider-v([0-9]+(?:\.[0-9]+)+)-linux-x64\.deb' }
 strategy = "cider"
