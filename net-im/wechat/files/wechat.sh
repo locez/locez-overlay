@@ -1,37 +1,51 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 set -euo pipefail
 
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 
+read_flags_file() {
+	local file="$1"
+	local -n out_arr="$2"
+	[[ -f "${file}" ]] || return 0
+	mapfile -d '' -t out_arr < <(
+		sed -e 's/\r$//' -e '/^[[:space:]]*#/d' "${file}" | xargs -r printf '%s\0'
+	)
+}
+
+migrate_wechat_data() {
+	local src="$1" dst="$2"
+	local moved=0
+	for item in .xwechat xwechat_files; do
+		if [[ -e "${src}/${item}" && ! -e "${dst}/${item}" ]]; then
+			mv -v "${src}/${item}" "${dst}/${item}"
+			moved=1
+		fi
+	done
+	return $(( moved ? 0 : 1 ))
+}
+
 if [[ ! -e "${HOME}/.xwechat" && ! -e "${HOME}/xwechat_files" ]]; then
-  if [[ -e "${XDG_DATA_HOME}/wechat/home/.xwechat" && -e "${XDG_DATA_HOME}/wechat/home/xwechat_files" ]]; then
-    echo Merging the old data directories from \$XDG_DATA_HOME...
-    mv -v "${XDG_DATA_HOME}/wechat/home/.xwechat" "${HOME}/.xwechat"
-    mv -v "${XDG_DATA_HOME}/wechat/home/xwechat_files" "${HOME}/xwechat_files"
-  elif [[ -e "${XDG_CONFIG_HOME}/wechat/.xwechat" && -e "${XDG_CONFIG_HOME}/wechat/xwechat_files" ]]; then
-    echo Merging the data directories from \$XDG_CONFIG_HOME...
-    mv -v "${XDG_CONFIG_HOME}/wechat/.xwechat" "${HOME}/.xwechat"
-    mv -v "${XDG_CONFIG_HOME}/wechat/xwechat_files" "${HOME}/xwechat_files"
-  fi
+	if migrate_wechat_data "${XDG_DATA_HOME}/wechat/home" "${HOME}"; then
+		echo "Migrated WeChat data from ${XDG_DATA_HOME}/wechat/home to ${HOME}"
+	elif migrate_wechat_data "${XDG_CONFIG_HOME}/wechat" "${HOME}"; then
+		echo "Migrated WeChat data from ${XDG_CONFIG_HOME}/wechat to ${HOME}"
+	fi
 fi
 
 export QT_AUTO_SCREEN_SCALE_FACTOR=1
 export GTK_USE_PORTAL=1
 
 if [[ -z "${QT_QPA_PLATFORM:-}" ]]; then
-  if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-    export QT_QPA_PLATFORM="wayland;xcb"
-  else
-    export QT_QPA_PLATFORM="xcb"
-  fi
+	if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+		export QT_QPA_PLATFORM="wayland;xcb"
+	else
+		export QT_QPA_PLATFORM="xcb"
+	fi
 fi
 
-declare -a user_wechat_flags
-if [[ -f "${XDG_CONFIG_HOME}/wechat-flags.conf" ]]; then
-  mapfile -t user_wechat_flags < <(grep -v '^#' "${XDG_CONFIG_HOME}/wechat-flags.conf")
-  echo "User WeChat flags:" "${user_wechat_flags[@]}"
-fi
+declare -a user_wechat_flags=()
+read_flags_file "${XDG_CONFIG_HOME}/wechat-flags.conf" user_wechat_flags
 
 exec /opt/wechat/wechat "${user_wechat_flags[@]}" "$@"
