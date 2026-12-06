@@ -312,6 +312,7 @@ runs:
           --pr-body-file "${{ runner.temp }}/ai-pr-body.md"
           --include-extra-paths
           --draft
+          --skip-ci
           --run-url "$RUN_URL"
           --result-file "${{ runner.temp }}/ai-pr-result.json"
         )

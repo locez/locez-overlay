@@ -131,7 +131,7 @@ strategy = { type = "github-release", url_template = "https://github.com/yetone/
 cadence = "weekly"
 retention = { type = "replace" }
 policy = "auto-merge"
-build = { mode = "emerge-bin" }
+build = { mode = "emerge-bin", use = ["-gui"] }
 
 [packages."media-libs/libdicom"]
 detect = { type = "nvchecker", source = "github", github = "ImagingDataCommons/libdicom", use_latest_release = true, prefix = "v" }

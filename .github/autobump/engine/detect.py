@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,6 +14,32 @@ from .common import BumpError, get_local_version, run, version_key
 from .notify import fetch_open_failure_issues, parse_issue_meta
 from .plugins import run_custom_detect, run_guard_alerts
 from .schema import AutomationConfig, generate_nvchecker_toml
+
+_NV_LOG_ERR_RE = re.compile(r"^\[E\s+[^\]]+\]\s+([a-z0-9_-]+/[a-zA-Z0-9_+-]+):\s+(.+)$")
+
+
+def _parse_nvchecker_errors(stderr: str, default_pkg: str = "nvchecker") -> list[dict[str, str]]:
+    """Collapse multi-line nvchecker error tracebacks into one concise entry per failing package."""
+    by_pkg: dict[str, str] = {}
+    fallback: list[str] = []
+    for raw_line in (stderr or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _NV_LOG_ERR_RE.match(line)
+        if m:
+            pkg, msg = m.group(1), m.group(2).strip()
+            # Prefer concise `no-result` summary when present; otherwise keep first error for that pkg.
+            if pkg not in by_pkg or msg.startswith("no-result"):
+                by_pkg[pkg] = msg[:400]
+            continue
+        if ("failed" in line.lower() or "error" in line.lower()) and not line.startswith("nvchecker."):
+            if line[:400] not in fallback:
+                fallback.append(line[:400])
+
+    if by_pkg:
+        return [{"pkg": pkg, "error": msg} for pkg, msg in sorted(by_pkg.items())]
+    return [{"pkg": default_pkg, "error": msg} for msg in fallback]
 
 
 def filter_throttled_updates(
@@ -86,16 +113,20 @@ def detect_updates(
             nv_env = dict(os.environ)
             gh_tok = nv_env.get("NVCHECKER_GITHUB_TOKEN") or nv_env.get("GITHUB_TOKEN") or nv_env.get("GH_TOKEN")
             if gh_tok:
-                nv_env["NVCHECKER_GITHUB_TOKEN"] = gh_tok
+                # Native nvchecker reads GitHub tokens from a keyfile ([keys] github = "..."),
+                # NOT from NVCHECKER_GITHUB_TOKEN env var (which left calls unauthenticated at 60 req/hr).
+                escaped_tok = gh_tok.replace("\\", "\\\\").replace('"', '\\"')
+                keyfile = tdir / "keyfile.toml"
+                keyfile.write_text(f'[keys]\ngithub = "{escaped_tok}"\n', encoding="utf-8")
+                keyfile.chmod(0o600)
+                nv_cmd.extend(["-k", str(keyfile)])
             res = run(nv_cmd, env=nv_env, check=False)
             new_file = tdir / "new.json"
             if not new_file.exists():
                 raise BumpError(f"nvchecker failed to produce output:\n{res.stderr or res.stdout}")
             data = json.loads(new_file.read_text(encoding="utf-8")).get("data", {})
 
-            for line in (res.stderr or "").splitlines():
-                if "failed" in line.lower() or "error" in line.lower():
-                    errors.append({"pkg": only_pkg or "nvchecker", "error": line.strip()})
+            errors.extend(_parse_nvchecker_errors(res.stderr or "", only_pkg or "nvchecker"))
 
             for pkg in nv_pkgs:
                 spec = cfg.packages[pkg]

@@ -368,7 +368,7 @@ def _cmd_parse_issue_meta(cfg: AutomationConfig, args: argparse.Namespace) -> in
 
 
 def _cmd_close_issue(cfg: AutomationConfig, args: argparse.Namespace) -> int:
-    close_github_failure_issue(cfg, args.pkg, args.comment)
+    close_github_failure_issue(cfg, args.pkg, args.comment, stage=args.stage)
     return 0
 
 
@@ -437,6 +437,7 @@ def _cmd_publish_pr(cfg: AutomationConfig, args: argparse.Namespace) -> int:
         draft=args.draft,
         auto_merge=args.auto_merge,
         keep_pr_metadata=args.keep_pr_metadata,
+        skip_ci=args.skip_ci,
         close_comment=args.close_comment,
         merge_notify_title=args.merge_notify_title,
         run_url=args.run_url,
@@ -565,6 +566,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("close-issue", help="Close open failure issue for a package")
     p.add_argument("--pkg", required=True)
     p.add_argument("--comment", required=True)
+    p.add_argument("--stage", default="", help="Optional stage filter matching embedded autobump-meta")
     p.set_defaults(func=_cmd_close_issue)
 
     p = sub.add_parser("ai-repair", help="Run pluggable or containerized Merry AI repair with file-scope & credential guardrails")
@@ -616,6 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--draft", action="store_true")
     p.add_argument("--auto-merge", action="store_true")
     p.add_argument("--keep-pr-metadata", action="store_true", help="Do not overwrite existing PR title/body when pushing updates")
+    p.add_argument("--skip-ci", action="store_true", help="Append [skip ci] trailer so already-verified bot PRs skip redundant approval-gated workflows")
     p.add_argument("--close-comment", default="", help="Optional issue close comment (supports {pr_num} placeholder)")
     p.add_argument("--merge-notify-title", default="")
     p.add_argument("--run-url", default="")

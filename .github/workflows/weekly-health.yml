@@ -27,11 +27,23 @@ jobs:
 
       - name: Run full-overlay dep-resolve sweep & signer URL probes in Gentoo stage3
         id: health
+        timeout-minutes: 35
         continue-on-error: true
         uses: ./.github/actions/gentoo-build-test
         with:
           mode: health-check
           log-dir: ${{ runner.temp }}/health-logs
+
+      - name: Auto-close stale overlay health issue on success
+        if: steps.health.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py close-issue \
+            --pkg "overlay/health" \
+            --stage "weekly-health" \
+            --comment "Resolved: weekly overlay health check passed (${RUN_URL})."
 
       - name: Upload health check logs on failure
         if: steps.health.outcome != 'success'
@@ -109,12 +121,24 @@ jobs:
 
       - name: Build & smoke-test 9999 live ebuild in Gentoo stage3
         id: test
+        timeout-minutes: 75
         continue-on-error: true
         uses: ./.github/actions/gentoo-build-test
         with:
           package: ${{ matrix.pkg }}
           live: "true"
           log-dir: ${{ runner.temp }}/live-logs
+
+      - name: Auto-close stale 9999 live failure issue on success
+        if: steps.test.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py close-issue \
+            --pkg "${{ matrix.pkg }}" \
+            --stage "weekly-live" \
+            --comment "Resolved: 9999 live ebuild build/test passed on ${{ matrix.arch }} (${RUN_URL})."
 
       - name: Upload live build logs on failure
         if: steps.test.outcome != 'success'

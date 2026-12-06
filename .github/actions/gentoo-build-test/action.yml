@@ -136,6 +136,7 @@ runs:
     - name: Restore daily Gentoo Portage tree cache
       if: steps.cache_keys.outputs.cache_mode == 'actions'
       id: restore_tree
+      continue-on-error: true
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.cache_keys.outputs.tree_dir }}
@@ -144,6 +145,7 @@ runs:
     - name: Restore weekly Gentoo CI binpkg cache
       if: steps.cache_keys.outputs.cache_mode == 'actions' && inputs.mode == 'build-test'
       id: restore_binpkgs
+      continue-on-error: true
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.cache_keys.outputs.binpkg_dir }}
@@ -241,7 +243,8 @@ runs:
         fi
 
         SCRIPT_PATH="$(mktemp "${{ runner.temp }}/gentoo-${MODE}.XXXXXX.sh")"
-        trap 'rm -f "$SCRIPT_PATH"' EXIT
+        CNAME="gentoo-${MODE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${RANDOM}"
+        trap 'docker rm -f "$CNAME" >/dev/null 2>&1 || true; rm -f "$SCRIPT_PATH"' EXIT TERM INT
 
         DOCKER_ENVS=()
         if [ "$IS_SELF_HOSTED_X64" = "true" ]; then
@@ -324,7 +327,6 @@ runs:
 
         set +e
         if [ -n "$SAVE_IMG" ] && [ "$MODE" = "build-test" ]; then
-          CNAME="gentoo-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${RANDOM}"
           docker run --name "$CNAME" \
             "${DOCKER_ENVS[@]}" \
             "${DOCKER_MOUNTS[@]}" \
@@ -340,7 +342,7 @@ runs:
           fi
           docker rm -f "$CNAME" >/dev/null 2>&1 || true
         else
-          docker run --rm \
+          docker run --rm --name "$CNAME" \
             "${DOCKER_ENVS[@]}" \
             "${DOCKER_MOUNTS[@]}" \
             "$IMAGE" \

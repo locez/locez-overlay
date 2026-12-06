@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .builder import describe_build_params
-from .common import USER_AGENT, run
+from .common import USER_AGENT, run_with_retry
 from .schema import AutomationConfig
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -70,7 +70,7 @@ def fetch_open_failure_issues(cfg: AutomationConfig) -> list[dict[str, str]]:
     label = cfg.notify.github_label
     if not repo or not cfg.notify.github_issue:
         return []
-    res = run(
+    res = run_with_retry(
         [
             "gh",
             "issue",
@@ -187,7 +187,7 @@ def upsert_github_failure_issue(
     """Create or update a deduped GitHub failure issue; returns {'action', 'number', 'url'}."""
     label = cfg.notify.github_label
     repo = cfg.overlay.repository
-    run(
+    run_with_retry(
         [
             "gh",
             "label",
@@ -204,7 +204,7 @@ def upsert_github_failure_issue(
     )
 
     search_prefix = f"[{label}] {pkg}"
-    res = run(
+    res = run_with_retry(
         [
             "gh",
             "issue",
@@ -231,12 +231,12 @@ def upsert_github_failure_issue(
     if existing:
         num = str(existing["number"])
         if existing.get("title") != title:
-            run(["gh", "issue", "edit", num, "-R", repo, "--title", title])
-            run(["gh", "issue", "comment", num, "-R", repo, "--body", body])
+            run_with_retry(["gh", "issue", "edit", num, "-R", repo, "--title", title])
+            run_with_retry(["gh", "issue", "comment", num, "-R", repo, "--body", body])
             return {"action": "updated", "number": int(num), "url": existing.get("url", "")}
         return {"action": "deduped", "number": int(num), "url": existing.get("url", "")}
 
-    created = run(
+    created = run_with_retry(
         ["gh", "issue", "create", "-R", repo, "--title", title, "--label", label, "--body", body]
     )
     url = created.stdout.strip().splitlines()[-1] if created.stdout.strip() else ""
@@ -244,10 +244,10 @@ def upsert_github_failure_issue(
     return {"action": "created", "number": num, "url": url}
 
 
-def close_github_failure_issue(cfg: AutomationConfig, pkg: str, comment: str) -> None:
+def close_github_failure_issue(cfg: AutomationConfig, pkg: str, comment: str, *, stage: str = "") -> None:
     label = cfg.notify.github_label
     repo = cfg.overlay.repository
-    res = run(
+    res = run_with_retry(
         [
             "gh",
             "issue",
@@ -261,14 +261,18 @@ def close_github_failure_issue(cfg: AutomationConfig, pkg: str, comment: str) ->
             "--search",
             f"[{label}] {pkg} in:title",
             "--json",
-            "number",
+            "number,title,body",
         ],
         check=False,
     )
     if res.returncode != 0 or not res.stdout.strip():
         return
     for item in json.loads(res.stdout):
-        run(["gh", "issue", "close", str(item["number"]), "-R", repo, "--comment", comment], check=False)
+        if stage:
+            meta = parse_issue_meta(str(item.get("body", "")), title=str(item.get("title", "")), label=label)
+            if meta.get("stage", "") != stage:
+                continue
+        run_with_retry(["gh", "issue", "close", str(item["number"]), "-R", repo, "--comment", comment], check=False)
 
 
 def notify_event(

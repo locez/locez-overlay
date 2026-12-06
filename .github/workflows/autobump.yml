@@ -17,6 +17,7 @@ concurrency:
 jobs:
   detect:
     runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 15
     permissions:
       contents: read
       issues: write
@@ -35,7 +36,7 @@ jobs:
         run: |
           python3 -m venv "${{ runner.temp }}/nv-venv"
           # Install all portable nvchecker extras (excluding Arch-only vercmp/pyalpm)
-          "${{ runner.temp }}/nv-venv/bin/pip" install --quiet --upgrade \
+          "${{ runner.temp }}/nv-venv/bin/pip" install --quiet --retries 5 --upgrade \
             "nvchecker[pypi,awesomeversion,portage,htmlparser,rpmrepo,jq,git-dulwich,git-pygit2]>=2.15,<3"
           echo "${{ runner.temp }}/nv-venv/bin" >> "$GITHUB_PATH"
 
@@ -69,6 +70,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PKG: ${{ inputs.package }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
@@ -97,6 +99,11 @@ jobs:
               --detail "$ERR_TEXT" \
               --stage "detect" \
               --run-url "$RUN_URL"
+          elif [ -z "$INPUT_PKG" ]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py close-issue \
+              --pkg "overlay/detect" \
+              --stage "detect" \
+              --comment "Resolved: version detection succeeded with 0 errors (${RUN_URL})."
           fi
 
   process:

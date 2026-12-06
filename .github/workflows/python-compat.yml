@@ -83,6 +83,7 @@ jobs:
       - name: Build & smoke-test with newest Python target in Gentoo stage3
         id: build_test
         if: steps.sync.outputs.status == 'updated' && steps.pkgcheck.outcome == 'success'
+        timeout-minutes: 150
         continue-on-error: true
         uses: ./.github/actions/gentoo-build-test
         with:
@@ -133,6 +134,7 @@ jobs:
             --commit-message "${PKG}: sync PYTHON_COMPAT (${MAX_T})" \
             --pr-title "${PKG}: sync PYTHON_COMPAT (${MAX_T})" \
             --pr-body-file "${{ runner.temp }}/py-pr-body.md" \
+            --skip-ci \
             --run-url "$RUN_URL" \
             "${MERGE_ARGS[@]}"
 

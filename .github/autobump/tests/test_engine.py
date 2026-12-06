@@ -47,9 +47,15 @@ from engine.deps import (
     stage_git_submodules,
     vendor_zig_deps,
 )
-from engine.detect import filter_throttled_updates
+from engine.detect import _parse_nvchecker_errors, detect_updates, filter_throttled_updates
 from engine.git_pr import merge_pr, publish_pr
-from engine.notify import extract_log_excerpt, format_issue_meta, format_telegram_event, parse_issue_meta
+from engine.notify import (
+    close_github_failure_issue,
+    extract_log_excerpt,
+    format_issue_meta,
+    format_telegram_event,
+    parse_issue_meta,
+)
 from engine.plugins import PLUGINS, STRATEGIES
 from engine.plugins.antigravity import bump_antigravity_cli
 from engine.plugins.base import BumpContext
@@ -182,6 +188,10 @@ class TestBuilderScripts(unittest.TestCase):
                 self.assertIn('eselect profile set "${PROFILE}"', script)
                 self.assertIn('aarch64) GENTOO_ARCH="arm64"; BINHOST_SUBARCH="arm64" ;;', script)
                 self.assertIn('CONFIG_PROTECT="-*"', script)
+                self.assertIn("FETCHCOMMAND=", script)
+                self.assertIn("--read-timeout=30", script)
+                self.assertIn("emerge-webrsync -q || { sleep 5; emerge-webrsync -q; }", script)
+                self.assertIn("emerge-fetch.log", script)
                 self.assertIn("parallel-install", script)
                 self.assertIn("-merge-sync", script)
                 self.assertNotIn("--binpkg-respect-use", script)
@@ -864,7 +874,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             close_mock.assert_called_once_with(cfg, "cat/demo", "Resolved via PR #42.")
             notify_mock.assert_called_once()
 
-            # Draft PR must never call gh pr merge even if auto_merge=True
+            # Draft PR must never call gh pr merge even if auto_merge=True; skip_ci appends [skip ci] trailer
             commands.clear()
             with patch("engine.git_pr.run", side_effect=fake_run):
                 draft_res = publish_pr(
@@ -876,10 +886,12 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
                     pr_body="draft",
                     draft=True,
                     auto_merge=True,
+                    skip_ci=True,
                 )
             self.assertEqual(draft_res["status"], "opened")
             self.assertTrue(any("--draft" in c for c in commands))
             self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in commands))
+            self.assertIn(["git", "commit", "-m", "cat/demo: AI fix\n\n[skip ci]"], commands)
 
             # Transient TLS timeout on gh pr create retries and recovers even if create succeeded server-side
             create_calls = {"n": 0}
@@ -918,13 +930,115 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             self.assertEqual(create_calls["n"], 2)
             retry_sleep.assert_called_once_with(3)
 
-            # Direct merge_pr exhaustion raises BumpError
+            # merge_pr recovers cleanly if PR was already merged server-side despite gh pr merge error
+            def already_merged_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[:3] == ["gh", "pr", "merge"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "already merged")
+                if cmd[:3] == ["gh", "pr", "view"]:
+                    return subprocess.CompletedProcess(cmd, 0, '{"state": "MERGED"}', "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch("engine.git_pr.run", side_effect=already_merged_run):
+                merged_res = merge_pr(cfg, pkg="cat/demo", pr_num="42", branch="autobump/cat-demo", max_attempts=1)
+            self.assertEqual(merged_res["status"], "merged")
+
+            # Direct merge_pr exhaustion raises BumpError with diagnostic stderr detail
+            def always_fail_merge(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[:3] == ["gh", "pr", "merge"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "mergeability check failed")
+                if cmd[:3] == ["gh", "pr", "view"]:
+                    return subprocess.CompletedProcess(cmd, 0, '{"state": "OPEN"}', "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
             with (
-                patch("engine.git_pr.run", return_value=subprocess.CompletedProcess(["gh"], 1, "", "err")),
+                patch("engine.git_pr.run", side_effect=always_fail_merge),
                 patch("engine.git_pr.time.sleep"),
-                self.assertRaises(BumpError),
+                self.assertRaises(BumpError) as ctx_err,
             ):
                 merge_pr(cfg, pkg="cat/demo", pr_num="42", branch="autobump/cat-demo", max_attempts=2)
+            self.assertIn("mergeability check failed", str(ctx_err.exception))
+
+    def test_nvchecker_keyfile_error_dedup_and_stage_close(self) -> None:
+        from unittest.mock import patch
+
+        # 1. Deduplicate noisy nvchecker stderr tracebacks per package
+        noisy_stderr = "\n".join(
+            [
+                "[E 12-04 02:50:11 core:377] net-misc/tsshd: unexpected error happened error=HTTPError(403, 'Forbidden')",
+                "nvchecker.httpclient.base.HTTPError: (403, 'Forbidden', ...)",
+                '[E 12-04 02:50:11 core:450] net-misc/tsshd: no-result error="HTTPError(403, \'Forbidden\')"',
+                "[E 12-04 02:50:11 core:377] sys-kernel/cachyos-sources: timeout",
+            ]
+        )
+        parsed = _parse_nvchecker_errors(noisy_stderr)
+        self.assertEqual([e["pkg"] for e in parsed], ["net-misc/tsshd", "sys-kernel/cachyos-sources"])
+        self.assertTrue(parsed[0]["error"].startswith("no-result"))
+
+        # 2. detect_updates writes a 0600 keyfile.toml and passes -k to nvchecker when GITHUB_TOKEN is set
+        captured: dict[str, object] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "cat" / "demo"
+            pdir.mkdir(parents=True)
+            (pdir / "demo-1.0.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+            base_cfg = load_config(REPO_ROOT)
+            cfg = AutomationConfig(
+                repo_root=root,
+                overlay=base_cfg.overlay,
+                build=base_cfg.build,
+                notify=base_cfg.notify,
+                ai_repair=base_cfg.ai_repair,
+                packages={
+                    "cat/demo": PackageSpec(
+                        pkg="cat/demo",
+                        detect={"type": "nvchecker", "source": "github", "github": "org/demo"},
+                        strategy="github-release",
+                    )
+                },
+            )
+
+            def fake_nv_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                captured["cmd"] = list(cmd)
+                self.assertIn("-k", cmd)
+                kf = Path(cmd[cmd.index("-k") + 1])
+                captured["keyfile_text"] = kf.read_text(encoding="utf-8")
+                captured["keyfile_mode"] = kf.stat().st_mode & 0o777
+                conf = Path(cmd[cmd.index("-c") + 1])
+                new_json = Path(tomllib.loads(conf.read_text(encoding="utf-8"))["__config__"]["newver"])
+                new_json.write_text('{"version": 2, "data": {"cat/demo": {"version": "1.1"}}}\n', encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch.dict(os.environ, {"GITHUB_TOKEN": "ghs_test_secret_token"}, clear=False),
+                patch("engine.detect.run", side_effect=fake_nv_run),
+                patch("engine.detect.run_guard_alerts", return_value=([], [])),
+            ):
+                det = detect_updates(cfg)
+
+            self.assertEqual(len(det["updates"]), 1)
+            self.assertEqual(det["updates"][0]["upstream_ver"], "1.1")
+            self.assertEqual(captured["keyfile_mode"], 0o600)
+            self.assertIn('[keys]\ngithub = "ghs_test_secret_token"', str(captured["keyfile_text"]))
+
+            # 3. close_github_failure_issue with stage= only closes issues matching that stage
+            closed_nums: list[str] = []
+            issue_payload = json.dumps(
+                [
+                    {"number": 10, "title": "[autobump-failed] cat/demo: bump", "body": format_issue_meta({"pkg": "cat/demo", "stage": "build-test"})},
+                    {"number": 11, "title": "[autobump-failed] cat/demo: live", "body": format_issue_meta({"pkg": "cat/demo", "stage": "weekly-live"})},
+                ]
+            )
+
+            def fake_gh(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[:3] == ["gh", "issue", "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, issue_payload, "")
+                if cmd[:3] == ["gh", "issue", "close"]:
+                    closed_nums.append(cmd[3])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch("engine.notify.run_with_retry", side_effect=fake_gh):
+                close_github_failure_issue(cfg, "cat/demo", "live passed", stage="weekly-live")
+            self.assertEqual(closed_nums, ["11"])
 
     def test_cli_config_info_and_live_packages(self) -> None:
         info = json.loads(

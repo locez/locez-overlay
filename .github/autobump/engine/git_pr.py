@@ -9,35 +9,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .common import BumpError, run
+from .common import BumpError, run, run_with_retry
 from .notify import close_github_failure_issue, notify_event
 from .schema import AutomationConfig
 
 BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
-
-_TRANSIENT_NETWORK_MARKERS: tuple[str, ...] = (
-    "tls handshake timeout",
-    "timeout",
-    "timed out",
-    "connection reset",
-    "unexpected eof",
-    "http 500",
-    "http 502",
-    "http 503",
-    "http 504",
-    "502 bad gateway",
-    "503 service unavailable",
-    "504 gateway timeout",
-    "temporarily unavailable",
-    "could not resolve host",
-    "error connecting to api.github.com",
-)
-
-
-def _is_transient_network_error(text: str) -> bool:
-    low = text.lower()
-    return any(marker in low for marker in _TRANSIENT_NETWORK_MARKERS)
 
 
 def _run_with_retry(
@@ -48,22 +25,21 @@ def _run_with_retry(
     check: bool = True,
 ) -> Any:
     """Run a git/gh network command with backoff retries on transient network/5xx errors."""
-    last = None
-    for attempt in range(1, max_attempts + 1):
-        res = run(cmd, cwd=cwd, check=False)
-        last = res
-        if res.returncode == 0:
-            return res
-        detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
-        if attempt < max_attempts and _is_transient_network_error(detail):
-            time.sleep(attempt * 3)
-            continue
-        break
-    assert last is not None
-    if check and last.returncode != 0:
-        detail = (last.stderr or last.stdout or "").strip()
-        raise BumpError(f"Command failed ({last.returncode}): {' '.join(cmd)}\n{detail[-2000:]}")
-    return last
+    return run_with_retry(cmd, cwd=cwd, max_attempts=max_attempts, check=check, runner=run, sleeper=time.sleep)
+
+
+def _is_pr_merged(pr_num: str, cwd: Path) -> bool:
+    res = _run_with_retry(
+        ["gh", "pr", "view", str(pr_num), "--json", "state"],
+        cwd=cwd,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            return str(json.loads(res.stdout).get("state", "")).upper() == "MERGED"
+        except json.JSONDecodeError:
+            return False
+    return False
 
 
 def _find_open_pr(branch: str, cwd: Path) -> tuple[str, str]:
@@ -125,19 +101,29 @@ def merge_pr(
     _ensure_bot_identity(repo_root)
 
     merged = False
+    last_err = ""
     for attempt in range(1, max_attempts + 1):
         res = run(["gh", "pr", "merge", str(pr_num), "--squash", "--delete-branch"], cwd=repo_root, check=False)
         if res.returncode == 0:
             merged = True
             break
+        last_err = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+        if _is_pr_merged(str(pr_num), repo_root):
+            merged = True
+            break
         if attempt < max_attempts:
             time.sleep(attempt * 3)
-            run(["git", "fetch", "origin", base], cwd=repo_root)
-            run(["git", "rebase", f"origin/{base}"], cwd=repo_root)
-            run(["git", "push", "--force", "origin", branch], cwd=repo_root)
+            _run_with_retry(["git", "fetch", "origin", base], cwd=repo_root)
+            rb = run(["git", "rebase", f"origin/{base}"], cwd=repo_root, check=False)
+            if rb.returncode != 0:
+                rb_err = ((rb.stderr or "") + "\n" + (rb.stdout or "")).strip()
+                run(["git", "rebase", "--abort"], cwd=repo_root, check=False)
+                raise BumpError(f"Rebase failed while merging PR #{pr_num} for {pkg}:\n{rb_err[-1000:]}")
+            _run_with_retry(["git", "push", "--force", "origin", branch], cwd=repo_root)
 
     if not merged:
-        raise BumpError(f"Failed to auto-merge PR #{pr_num} for {pkg} after {max_attempts} attempts")
+        suffix = f"\n{last_err[-1000:]}" if last_err else ""
+        raise BumpError(f"Failed to auto-merge PR #{pr_num} for {pkg} after {max_attempts} attempts{suffix}")
 
     if close_comment:
         close_github_failure_issue(cfg, pkg, close_comment)
@@ -174,6 +160,7 @@ def publish_pr(
     draft: bool = False,
     auto_merge: bool = False,
     keep_pr_metadata: bool = False,
+    skip_ci: bool = False,
     close_comment: str = "",
     merge_notify_title: str = "",
     run_url: str = "",
@@ -196,7 +183,10 @@ def publish_pr(
     if diff_chk.returncode == 0:
         return {"status": "no_changes", "pkg": pkg, "branch": branch, "base": base, "pr_num": "", "pr_url": ""}
 
-    run(["git", "commit", "-m", commit_message], cwd=repo_root)
+    final_commit_msg = commit_message.rstrip()
+    if skip_ci and "[skip ci]" not in final_commit_msg.lower():
+        final_commit_msg = f"{final_commit_msg}\n\n[skip ci]"
+    run(["git", "commit", "-m", final_commit_msg], cwd=repo_root)
     _run_with_retry(["git", "push", "--force", "origin", branch], cwd=repo_root)
 
     pr_num, pr_url = _find_open_pr(branch, repo_root)

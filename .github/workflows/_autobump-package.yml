@@ -105,6 +105,7 @@ jobs:
       - name: Run Gentoo stage3 build & integration smoke test (X64)
         id: build_test
         if: steps.bump.outputs.status == 'bumped' && steps.pkgcheck.outcome == 'success'
+        timeout-minutes: 150
         continue-on-error: true
         uses: ./.github/actions/gentoo-build-test
         with:
@@ -156,6 +157,7 @@ jobs:
             --commit-message "${PKG}: bump ${LOCAL_VER} -> ${NEW_VER}" \
             --pr-title "${PKG}: bump ${LOCAL_VER} -> ${NEW_VER}" \
             --pr-body-file "${{ runner.temp }}/pr-body.md" \
+            --skip-ci \
             --run-url "$RUN_URL" \
             --result-file "${{ runner.temp }}/pr-result.json" \
             "${MERGE_ARGS[@]}"
@@ -297,6 +299,7 @@ jobs:
 
       - name: Verify bumped package on Gentoo stage3 (ARM64)
         id: arm64_build
+        timeout-minutes: 75
         continue-on-error: true
         uses: ./.github/actions/gentoo-build-test
         with:
@@ -325,7 +328,7 @@ jobs:
             --run-url "$RUN_URL"
 
       - name: Upload ARM64 build logs on failure
-        if: steps.arm64_build.outcome != 'success'
+        if: always() && steps.arm64_build.outcome != 'success' && steps.arm64_build.outcome != 'skipped'
         uses: actions/upload-artifact@v7
         with:
           name: arm64-build-logs-${{ inputs.slug }}
@@ -334,7 +337,7 @@ jobs:
           retention-days: 14
 
       - name: Notify on ARM64 verification failure
-        if: steps.arm64_build.outcome != 'success'
+        if: always() && steps.arm64_build.outcome != 'success' && steps.arm64_build.outcome != 'skipped'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

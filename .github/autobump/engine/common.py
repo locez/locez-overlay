@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import urllib.request
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -55,6 +56,66 @@ def run(
         detail = (res.stderr or res.stdout or "").strip()
         raise BumpError(f"Command failed ({res.returncode}): {' '.join(cmd)}\n{detail[-2000:]}")
     return res
+
+
+TRANSIENT_NETWORK_MARKERS: tuple[str, ...] = (
+    "tls handshake timeout",
+    "timeout",
+    "timed out",
+    "connection reset",
+    "unexpected eof",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "temporarily unavailable",
+    "could not resolve host",
+    "error connecting to api.github.com",
+)
+
+
+def is_transient_network_error(text: str) -> bool:
+    low = text.lower()
+    return any(marker in low for marker in TRANSIENT_NETWORK_MARKERS)
+
+
+def run_with_retry(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    max_attempts: int = 4,
+    check: bool = True,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    sleeper: Callable[[float], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a network CLI command (git/gh) with linear backoff retries on transient errors."""
+    exec_fn = runner or run
+    sleep_fn = sleeper or time.sleep
+    last: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(1, max_attempts + 1):
+        kwargs: dict[str, Any] = {"check": False}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        if env is not None:
+            kwargs["env"] = env
+        res = exec_fn(cmd, **kwargs)
+        last = res
+        if res.returncode == 0:
+            return res
+        detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+        if attempt < max_attempts and is_transient_network_error(detail):
+            sleep_fn(attempt * 3)
+            continue
+        break
+    assert last is not None
+    if check and last.returncode != 0:
+        detail = (last.stderr or last.stdout or "").strip()
+        raise BumpError(f"Command failed ({last.returncode}): {' '.join(cmd)}\n{detail[-2000:]}")
+    return last
 
 
 def http_get_text(url: str, timeout: int = 30, headers: dict[str, str] | None = None) -> str:
@@ -122,6 +183,12 @@ def download_file(url: str, dest: Path) -> Path:
             "3",
             "--retry-delay",
             "3",
+            "--connect-timeout",
+            "15",
+            "--speed-limit",
+            "4096",
+            "--speed-time",
+            "60",
             "-A",
             USER_AGENT,
             "-o",
