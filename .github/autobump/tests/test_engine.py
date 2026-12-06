@@ -575,7 +575,10 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             self.assertNotIn("my-private-model", scrubbed)
             self.assertIn("highway", scrubbed)
 
-            # 5. Disabled by default unless force=True
+            # 5. Disabled when ai_repair.enabled=False unless force=True
+            from dataclasses import replace
+
+            disabled_cfg = replace(cfg, ai_repair=replace(cfg.ai_repair, enabled=False))
             ctx_path = root / "ctx.json"
             ctx = FailureContext(
                 pkg="app-misc/bilihud",
@@ -589,7 +592,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
                 live=True,
             )
             ctx.write(ctx_path)
-            res = run_ai_repair(cfg, ctx_path, force=False)
+            res = run_ai_repair(disabled_cfg, ctx_path, force=False)
             self.assertEqual(res["status"], "disabled")
             prompt_text = render_repair_prompt(ctx, cfg, hot_scene=True)
             self.assertIn("app-misc/bilihud", prompt_text)
@@ -673,11 +676,12 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         cfg = load_config(REPO_ROOT)
         merry_env = {"MERRY_MODEL": "gpt-test", "MERRY_API_KEY": "sk-test-key"}
 
-        # 1. Policy gate: disabled by default unless force=True
-        g_disabled = evaluate_repair_gate(cfg, pkg="app-misc/bilihud", trigger="autobump", stage="build-test", source_env=merry_env)
+        # 1. Policy gate: disabled when ai_repair.enabled=False unless force=True
+        disabled_cfg = replace(cfg, ai_repair=replace(cfg.ai_repair, enabled=False))
+        g_disabled = evaluate_repair_gate(disabled_cfg, pkg="app-misc/bilihud", trigger="autobump", stage="build-test", source_env=merry_env)
         self.assertFalse(g_disabled["should_run"])
 
-        g_forced = evaluate_repair_gate(cfg, pkg="app-misc/bilihud", trigger="manual", stage="manual-ai-fix", force=True, source_env=merry_env)
+        g_forced = evaluate_repair_gate(disabled_cfg, pkg="app-misc/bilihud", trigger="manual", stage="manual-ai-fix", force=True, source_env=merry_env)
         self.assertTrue(g_forced["should_run"])
         self.assertTrue(g_forced["use_merry_container"])
         self.assertEqual(g_forced["max_verify_rounds"], 2)

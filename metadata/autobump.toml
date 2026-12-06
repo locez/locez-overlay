@@ -29,7 +29,7 @@ telegram_events = ["failed", "ai_draft_pr", "zfs_unlocked", "health_alert"]
 
 [ai_repair]
 # false = manual `/ai-fix` triggers only; set true to also run automatically on configured CI failures.
-enabled = false
+enabled = true
 mode = "draft-pr"
 timeout_seconds = 7200
 # Automatic triggers active when enabled = true (manual /ai-fix always runs regardless)
