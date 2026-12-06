@@ -52,14 +52,12 @@ RDEPEND="
 	x11-libs/cairo
 	x11-libs/gtk+:3
 	x11-libs/libX11
-	x11-libs/libXScrnSaver
 	x11-libs/libXcomposite
 	x11-libs/libXdamage
 	x11-libs/libXext
 	x11-libs/libXfixes
 	x11-libs/libXft
 	x11-libs/libXrandr
-	x11-libs/libXtst
 	x11-libs/libnotify
 	x11-libs/libxcb
 	x11-libs/libxkbcommon
