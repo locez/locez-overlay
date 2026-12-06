@@ -288,6 +288,7 @@ def notify_event(
     local_ver: str = "",
     target_ver: str = "",
     stage: str = "",
+    arch: str = "",
     python_target: str = "",
     live: bool = False,
 ) -> dict[str, Any]:
@@ -312,6 +313,8 @@ def notify_event(
             ]
             if build_params["python_target"]:
                 param_lines.append(f"- **PYTHON_TARGET**: `{build_params['python_target']}`")
+            if arch:
+                param_lines.append(f"- **Arch**: `{arch}`")
             if build_params["smoke_test_script"]:
                 param_lines.append(f"- **Smoke test**: `{build_params['smoke_test_script']}`")
             param_lines.append(f"- **Command**: `{build_params['emerge_cmd']}`")
@@ -325,7 +328,7 @@ def notify_event(
             )
         if run_url:
             gh_body += f"Workflow run: {run_url}\n"
-        if event == "failed":
+        if event in ("failed", "health_alert"):
             gh_body += "\n_Comment `/ai-fix` to trigger an AI repair Draft PR attempt._\n"
         run_m = _RUN_ID_URL_RE.search(run_url or "")
         meta: dict[str, Any] = {
@@ -334,6 +337,7 @@ def notify_event(
             "local_ver": local_ver,
             "target_ver": target_ver,
             "stage": stage,
+            "arch": arch,
             "python_target": python_target,
             "live": live or bool(build_params.get("live")),
             "run_id": run_m.group(1) if run_m else "",

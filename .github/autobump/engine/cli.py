@@ -25,7 +25,7 @@ from .git_pr import merge_pr, publish_pr
 from .notify import close_github_failure_issue, extract_log_excerpt, notify_event, parse_issue_meta
 from .plugins import bump_package
 from .python_compat import apply_python_compat_sync, scan_python_compat_updates
-from .repair import run_ai_repair
+from .repair import enrich_context_with_verification_feedback, evaluate_repair_gate, run_ai_repair
 from .schema import AutomationConfig, load_config
 
 
@@ -304,6 +304,8 @@ def _cmd_collect_context(cfg: AutomationConfig, args: argparse.Namespace) -> int
         ctx = FailureContext.from_file(Path(args.base_context))
         if issue_comments:
             ctx.issue_comments = issue_comments
+        if args.arch and not ctx.arch:
+            ctx.arch = args.arch
         if args.python_target and not ctx.python_target:
             ctx.python_target = args.python_target
         if args.live:
@@ -311,6 +313,7 @@ def _cmd_collect_context(cfg: AutomationConfig, args: argparse.Namespace) -> int
         ctx.write(Path(args.out))
         print(f"Merged FailureContext to {args.out}")
         return 0
+    spec = cfg.packages.get(args.pkg)
     ctx = collect_failure_context(
         repo_root=cfg.repo_root,
         pkg=args.pkg,
@@ -319,12 +322,14 @@ def _cmd_collect_context(cfg: AutomationConfig, args: argparse.Namespace) -> int
         target_ver=args.target_ver,
         summary=args.summary,
         run_url=args.run_url,
+        arch=args.arch,
         log_files=log_map,
         issue_body=issue_body,
         issue_comments=issue_comments,
         diff_base=args.diff_base,
         python_target=args.python_target,
         live=args.live,
+        smoke_test_rel=spec.smoke_test_script if spec else "",
     )
     ctx.write(Path(args.out))
     print(f"Wrote FailureContext to {args.out}")
@@ -348,10 +353,11 @@ def _cmd_notify(cfg: AutomationConfig, args: argparse.Namespace) -> int:
         local_ver=args.local_ver,
         target_ver=args.target_ver,
         stage=args.stage,
+        arch=args.arch,
         python_target=args.python_target,
         live=args.live,
     )
-    _emit(res)
+    _emit(res, args.result_file)
     return 0
 
 
@@ -369,6 +375,35 @@ def _cmd_parse_issue_meta(cfg: AutomationConfig, args: argparse.Namespace) -> in
 
 def _cmd_close_issue(cfg: AutomationConfig, args: argparse.Namespace) -> int:
     close_github_failure_issue(cfg, args.pkg, args.comment, stage=args.stage)
+    return 0
+
+
+def _cmd_ai_repair_gate(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    res = evaluate_repair_gate(
+        cfg,
+        pkg=args.pkg,
+        trigger=args.trigger,
+        stage=args.stage,
+        force=args.force,
+        notify_action=args.notify_action,
+        existing_pr_branch=args.existing_pr_branch,
+    )
+    _emit(res, args.result_file)
+    return 0
+
+
+def _cmd_enrich_context(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    ctx = enrich_context_with_verification_feedback(
+        Path(args.context),
+        repo_root=cfg.repo_root,
+        round_num=args.round,
+        pkgcheck_outcome=args.pkgcheck_outcome,
+        stage3_outcome=args.stage3_outcome,
+        pkgcheck_log=Path(args.pkgcheck_log) if args.pkgcheck_log else None,
+        build_log=Path(args.build_log) if args.build_log else None,
+        console_log=Path(args.console_log) if args.console_log else None,
+    )
+    _emit({"pkg": ctx.pkg, "repair_round": ctx.repair_round, "context": args.context})
     return 0
 
 
@@ -531,6 +566,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target-ver", default="unknown")
     p.add_argument("--summary", required=True)
     p.add_argument("--run-url", default="")
+    p.add_argument("--arch", default="", help="Target CI architecture (x64|arm64)")
     p.add_argument("--log", action="append", default=[], help="name=path log files to attach")
     p.add_argument("--issue-body-file", default="", help="Optional GitHub Issue body markdown to extract summary/log excerpts")
     p.add_argument("--issue-comments-file", default="", help="Optional JSON array of GitHub Issue comments (filtered to trusted maintainers/bots)")
@@ -553,8 +589,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--local-ver", default="")
     p.add_argument("--target-ver", default="")
     p.add_argument("--stage", default="")
+    p.add_argument("--arch", default="", help="Target CI architecture (x64|arm64) for structured issue metadata")
     p.add_argument("--python-target", default="", help="Optional PYTHON_TARGETS impl for structured issue metadata")
     p.add_argument("--live", action="store_true", help="Indicate 9999 live ebuild build in structured issue metadata")
+    p.add_argument("--result-file", default="")
     p.set_defaults(func=_cmd_notify)
 
     p = sub.add_parser("parse-issue-meta", help="Extract structured metadata from a GitHub Issue body/title")
@@ -568,6 +606,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--comment", required=True)
     p.add_argument("--stage", default="", help="Optional stage filter matching embedded autobump-meta")
     p.set_defaults(func=_cmd_close_issue)
+
+    p = sub.add_parser("ai-repair-gate", help="Evaluate policy, stage, provider, and dedup eligibility for AI repair")
+    p.add_argument("--pkg", required=True)
+    p.add_argument("--trigger", default="")
+    p.add_argument("--stage", default="")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--notify-action", default="")
+    p.add_argument("--existing-pr-branch", default="")
+    p.add_argument("--result-file", default="")
+    p.set_defaults(func=_cmd_ai_repair_gate)
+
+    p = sub.add_parser("enrich-context", help="Append clean-verification failure logs to FailureContext for next repair round")
+    p.add_argument("--context", required=True)
+    p.add_argument("--round", type=int, required=True)
+    p.add_argument("--pkgcheck-outcome", default="skipped")
+    p.add_argument("--stage3-outcome", default="skipped")
+    p.add_argument("--pkgcheck-log", default="")
+    p.add_argument("--build-log", default="")
+    p.add_argument("--console-log", default="")
+    p.set_defaults(func=_cmd_enrich_context)
 
     p = sub.add_parser("ai-repair", help="Run pluggable or containerized Merry AI repair with file-scope & credential guardrails")
     p.add_argument("--context", required=True, help="Path to FailureContext JSON")

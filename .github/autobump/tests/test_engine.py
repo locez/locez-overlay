@@ -74,10 +74,13 @@ from engine.repair import (
     MERRY_ENV_KEYS,
     _resolve_repair_temp_parent,
     _strip_git_extraheader,
+    allowed_package_smoke_path,
     build_isolated_host_env,
     build_merry_docker_cmd,
     build_redaction_values,
     collect_merry_container_env,
+    enrich_context_with_verification_feedback,
+    evaluate_repair_gate,
     extract_merry_final_summary,
     has_merry_provider_config,
     redact_sensitive_text,
@@ -412,6 +415,25 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             validate_allowed_changes(["net-im/wechat/wechat-4.1.14.ebuild", "licenses/Tencent-Weixin"], "net-im/wechat", ("licenses/",)),
             [],
         )
+        # Package-specific smoke test is allowed only via exact file allowlist (never _shared/ or sibling packages)
+        self.assertEqual(
+            validate_allowed_changes(
+                ["net-im/wechat/wechat-4.1.14.ebuild", ".github/smoke/net-im/wechat.sh"],
+                "net-im/wechat",
+                ("licenses/",),
+                allowed_exact_files=(".github/smoke/net-im/wechat.sh",),
+            ),
+            [],
+        )
+        self.assertEqual(
+            validate_allowed_changes(
+                [".github/smoke/_shared/check-elf.sh", ".github/smoke/net-im/dingtalk.sh"],
+                "net-im/wechat",
+                ("licenses/",),
+                allowed_exact_files=(".github/smoke/net-im/wechat.sh",),
+            ),
+            [".github/smoke/_shared/check-elf.sh", ".github/smoke/net-im/dingtalk.sh"],
+        )
         self.assertEqual(
             validate_allowed_changes(["net-im/wechat/Manifest", ".github/workflows/autobump.yml"], "net-im/wechat", ("licenses/",)),
             [".github/workflows/autobump.yml"],
@@ -643,6 +665,106 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         self.assertEqual(extracted["run_id"], "987654321")
         self.assertEqual(extracted["detail"], "Gentoo stage3 build failed")
         self.assertEqual(extracted["log_excerpt"], "ERROR: test_foo failed")
+
+    def test_ai_repair_v2_gate_smoke_mount_and_feedback_loop(self) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        cfg = load_config(REPO_ROOT)
+        merry_env = {"MERRY_MODEL": "gpt-test", "MERRY_API_KEY": "sk-test-key"}
+
+        # 1. Policy gate: disabled by default unless force=True
+        g_disabled = evaluate_repair_gate(cfg, pkg="app-misc/bilihud", trigger="autobump", stage="build-test", source_env=merry_env)
+        self.assertFalse(g_disabled["should_run"])
+
+        g_forced = evaluate_repair_gate(cfg, pkg="app-misc/bilihud", trigger="manual", stage="manual-ai-fix", force=True, source_env=merry_env)
+        self.assertTrue(g_forced["should_run"])
+        self.assertTrue(g_forced["use_merry_container"])
+        self.assertEqual(g_forced["max_verify_rounds"], 2)
+
+        # 2. When enabled=True, skip non-repairable stages (pr-merge), deduped issues, and open PRs
+        enabled_cfg = replace(cfg, ai_repair=replace(cfg.ai_repair, enabled=True))
+        self.assertFalse(
+            evaluate_repair_gate(enabled_cfg, pkg="app-misc/bilihud", trigger="autobump", stage="pr-merge", source_env=merry_env)["should_run"]
+        )
+        self.assertFalse(
+            evaluate_repair_gate(enabled_cfg, pkg="app-misc/bilihud", trigger="autobump", stage="build-test", notify_action="deduped", source_env=merry_env)["should_run"]
+        )
+        with patch("engine.repair._has_open_pr", return_value=True):
+            self.assertFalse(
+                evaluate_repair_gate(
+                    enabled_cfg,
+                    pkg="app-misc/bilihud",
+                    trigger="autobump-arm64",
+                    stage="arm64-build-test",
+                    existing_pr_branch="ai-fix/app-misc-bilihud-arm64",
+                    source_env=merry_env,
+                )["should_run"]
+            )
+        with patch("engine.repair._has_open_pr", return_value=False):
+            g_ok = evaluate_repair_gate(
+                enabled_cfg,
+                pkg="app-misc/bilihud",
+                trigger="weekly-live",
+                stage="weekly-live",
+                existing_pr_branch="ai-fix/app-misc-bilihud-live-arm64",
+                source_env=merry_env,
+            )
+            self.assertTrue(g_ok["should_run"])
+
+        # 3. Package-only smoke test mount + Round 2 feedback enrichment & prompt rendering
+        smoke_rel = allowed_package_smoke_path(cfg, "app-misc/bilihud")
+        self.assertEqual(smoke_rel, ".github/smoke/app-misc/bilihud.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            merry_bin = tdir / "merry"
+            merry_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            prompt_p = tdir / "prompt.md"
+            entry_p = tdir / "entry.sh"
+            prompt_p.write_text("", encoding="utf-8")
+            entry_p.write_text("", encoding="utf-8")
+            docker_cmd, _, _ = build_merry_docker_cmd(
+                cfg,
+                pkg="app-misc/bilihud",
+                image="gentoo/stage3:systemd",
+                merry_bin=merry_bin,
+                prompt_file=prompt_p,
+                entrypoint_file=entry_p,
+                merry_env=merry_env,
+            )
+            self.assertIn(f"{(REPO_ROOT / smoke_rel).resolve()}:/overlay/{smoke_rel}:rw", docker_cmd)
+
+            ctx_path = tdir / "ctx.json"
+            pkgcheck_log = tdir / "pkgcheck.log"
+            pkgcheck_log.write_text("app-misc/bilihud\n  UnknownUseFlag: foo\n", encoding="utf-8")
+            ctx = FailureContext(
+                pkg="app-misc/bilihud",
+                stage="arm64-build-test",
+                arch="arm64",
+                local_ver="1.0",
+                target_ver="1.1",
+                summary="ARM64 smoke failed",
+                smoke_test_path=smoke_rel,
+                smoke_test_content="#!/usr/bin/env bash\nbilihud --version\n",
+                metadata_xml="<pkgmetadata/>",
+            )
+            ctx.write(ctx_path)
+            updated = enrich_context_with_verification_feedback(
+                ctx_path,
+                repo_root=REPO_ROOT,
+                round_num=2,
+                pkgcheck_outcome="failure",
+                stage3_outcome="skipped",
+                pkgcheck_log=pkgcheck_log,
+            )
+            self.assertEqual(updated.repair_round, 2)
+            self.assertIn("UnknownUseFlag", updated.verification_feedback)
+            prompt_r2 = render_repair_prompt(updated, cfg, hot_scene=False)
+            self.assertIn("(Verification Feedback Round 2)", prompt_r2)
+            self.assertIn("## Clean Verification Feedback (Round 2)", prompt_r2)
+            self.assertIn("**Target architecture**: `arm64`", prompt_r2)
+            self.assertIn(f"`{smoke_rel}`", prompt_r2)
+            self.assertIn("UnknownUseFlag", prompt_r2)
 
     def test_telegram_html_escaping(self) -> None:
         msg = format_telegram_event(
@@ -1228,6 +1350,7 @@ SRC_URI="
         cfg = load_config(REPO_ROOT)
         script = render_health_check_script(cfg, overlay_mount="/overlay", log_dir="/health-logs")
         self.assertIn("OVERLAY_HEALTH_PASSED", script)
+        self.assertIn("health-failures.json", script)
         self.assertIn("https://overlay.locez.com/healthz", script)
         for pkg in cfg.packages:
             self.assertIn(pkg, script)

@@ -164,10 +164,12 @@ jobs:
           LOG_ARGS=()
           [ -f "${{ runner.temp }}/py-build-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/py-build-logs/console.log")
           [ -f "${{ runner.temp }}/py-build-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/py-build-logs/build.log")
+          [ -f "${{ runner.temp }}/py-build-logs/emerge-fetch.log" ] && LOG_ARGS+=(--log "emerge_fetch=${{ runner.temp }}/py-build-logs/emerge-fetch.log")
 
           PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
             --pkg "$PKG" \
             --stage "$STAGE" \
+            --arch x64 \
             --local-ver "${{ matrix.old_compat }}" \
             --target-ver "${{ matrix.new_compat }}" \
             --summary "$SUMMARY" \
@@ -184,10 +186,27 @@ jobs:
             --local-ver "${{ matrix.old_compat }}" \
             --target-ver "${{ matrix.new_compat }}" \
             --stage "$STAGE" \
+            --arch x64 \
             --python-target "$MAX_T" \
             --log-file "${{ runner.temp }}/py-build-logs/build.log" \
             --log-file "${{ runner.temp }}/py-build-logs/console.log" \
-            --run-url "$RUN_URL"
+            --run-url "$RUN_URL" \
+            --result-file "${{ runner.temp }}/py-notify-result.json"
+
+          echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
+          echo "notify_action=$(jq -r '.github.action // ""' "${{ runner.temp }}/py-notify-result.json" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          echo "issue_number=$(jq -r '.github.number // ""' "${{ runner.temp }}/py-notify-result.json" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload FailureContext artifact
+        if: steps.on_fail.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: failure-context-${{ matrix.slug }}-x64
+          path: |
+            ${{ runner.temp }}/failure-context.json
+            ${{ runner.temp }}/py-build-logs
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Attempt pluggable AI repair (Draft PR only)
         if: steps.on_fail.outcome == 'success'
@@ -207,6 +226,10 @@ jobs:
             - **Manual review required** (AI PRs are never auto-merged)
             - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           notify-title: "AI Draft PR ready for PYTHON_COMPAT ${{ matrix.max_target }}"
+          trigger: python-compat
+          stage: ${{ steps.on_fail.outputs.stage }}
+          notify-action: ${{ steps.on_fail.outputs.notify_action }}
+          issue-number: ${{ steps.on_fail.outputs.issue_number }}
           python-target: ${{ matrix.max_target }}
           failure-image: ${{ steps.build_test.outputs.failure-image }}
           tree-dir: ${{ steps.build_test.outputs.tree-dir }}

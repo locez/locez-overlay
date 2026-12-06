@@ -16,6 +16,7 @@ strict environment allowlisting and temporary `.git/config` extraheader strippin
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -32,7 +33,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .builder import describe_build_params, render_repair_container_entrypoint
-from .common import BumpError, run
+from .common import BumpError, run, run_with_retry
 from .context import FailureContext
 from .schema import AutomationConfig
 
@@ -156,14 +157,148 @@ def changed_files_in_repo(repo_root: Path) -> list[str]:
     return sorted(set(paths))
 
 
+def allowed_package_smoke_path(cfg: AutomationConfig, pkg: str) -> str:
+    """Return the package's own .github/smoke/<cat>/<pn>.sh if editable and present (never _shared/)."""
+    if not cfg.ai_repair.allow_package_smoke_edit or "/" not in pkg:
+        return ""
+    candidate = f".github/smoke/{pkg}.sh"
+    return candidate if (cfg.repo_root / candidate).is_file() else ""
+
+
 def validate_allowed_changes(
     changed_paths: list[str],
     pkg: str,
     allowed_extra_paths: tuple[str, ...],
+    *,
+    allowed_exact_files: tuple[str, ...] = (),
 ) -> list[str]:
     """Return list of disallowed paths (empty list means all changes are within scope)."""
     allowed_prefixes = (f"{pkg.rstrip('/')}/", *(p.rstrip("/") + "/" for p in allowed_extra_paths))
-    return [p for p in changed_paths if not any(p.startswith(prefix) for prefix in allowed_prefixes)]
+    exact = {p.strip("/") for p in allowed_exact_files if p.strip("/")}
+    return [
+        p
+        for p in changed_paths
+        if p.strip("/") not in exact and not any(p.startswith(prefix) for prefix in allowed_prefixes)
+    ]
+
+
+def _has_open_pr(branch: str, repo_root: Path) -> bool:
+    if not branch:
+        return False
+    res = run_with_retry(
+        ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number"],
+        cwd=repo_root,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return False
+    try:
+        return bool(json.loads(res.stdout))
+    except json.JSONDecodeError:
+        return False
+
+
+def evaluate_repair_gate(
+    cfg: AutomationConfig,
+    *,
+    pkg: str,
+    trigger: str = "",
+    stage: str = "",
+    force: bool = False,
+    notify_action: str = "",
+    existing_pr_branch: str = "",
+    source_env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Unified policy, provider, stage, and anti-waste dedup gate for AI repair."""
+    env = source_env if source_env is not None else os.environ
+    slug = pkg.replace("/", "-")
+    base = {
+        "pkg": pkg,
+        "slug": slug,
+        "should_run": False,
+        "use_merry_container": False,
+        "max_verify_rounds": cfg.ai_repair.max_verify_rounds,
+        "stage3_image": cfg.build.stage3_image,
+        "reason": "",
+    }
+
+    has_custom = bool(env.get("AI_REPAIR_CMD", "").strip() or cfg.ai_repair.command.strip())
+    has_merry = has_merry_provider_config(collect_merry_container_env(env))
+    if not has_custom and not has_merry:
+        base["reason"] = "Neither Merry provider env (MERRY_MODEL + MERRY_API_KEY) nor AI_REPAIR_CMD is configured."
+        return base
+
+    if not force:
+        if not cfg.ai_repair.enabled:
+            base["reason"] = "Automatic AI repair is disabled ([ai_repair].enabled = false); trigger via /ai-fix."
+            return base
+        if trigger and trigger not in cfg.ai_repair.auto_triggers:
+            base["reason"] = f"Trigger '{trigger}' is not enabled in ai_repair.auto_triggers."
+            return base
+        if stage and stage not in cfg.ai_repair.repairable_stages:
+            base["reason"] = f"Stage '{stage}' is non-repairable (not in ai_repair.repairable_stages)."
+            return base
+        if notify_action == "deduped":
+            base["reason"] = "Skipping automatic AI repair because an identical failure issue is already open (deduped)."
+            return base
+        if existing_pr_branch and _has_open_pr(existing_pr_branch, cfg.repo_root):
+            base["reason"] = f"Skipping automatic AI repair because an open Draft PR already exists on '{existing_pr_branch}'."
+            return base
+
+    base["should_run"] = True
+    base["use_merry_container"] = not has_custom
+    base["reason"] = "Eligible for AI repair."
+    return base
+
+
+def enrich_context_with_verification_feedback(
+    context_file: Path,
+    *,
+    repo_root: Path,
+    round_num: int,
+    pkgcheck_outcome: str,
+    stage3_outcome: str,
+    pkgcheck_log: Path | None = None,
+    build_log: Path | None = None,
+    console_log: Path | None = None,
+    max_chars: int = 8000,
+) -> FailureContext:
+    """Update FailureContext with clean-verification failures and current git diff for next repair round."""
+    ctx = FailureContext.from_file(context_file)
+    ctx.repair_round = round_num
+
+    diff_targets = [ctx.pkg]
+    if ctx.smoke_test_path:
+        diff_targets.append(ctx.smoke_test_path)
+    diff_res = subprocess.run(
+        ["git", "diff", "--", *diff_targets],
+        cwd=str(repo_root),
+        text=True,
+        capture_output=True,
+    )
+    if diff_res.returncode == 0:
+        ctx.git_diff = diff_res.stdout[:8000]
+
+    feedback_parts = [
+        f"Your previous patch (Round {round_num - 1}) failed independent clean CI verification "
+        f"(`pkgcheck={pkgcheck_outcome}`, `clean_stage3={stage3_outcome}`).",
+        "Your Round edits are STILL present on disk under `/overlay`. Fix ONLY the remaining issue(s) below and re-verify.",
+    ]
+    for label, path in (
+        ("clean_pkgcheck", pkgcheck_log),
+        ("clean_stage3_build", build_log),
+        ("clean_stage3_console", console_log),
+    ):
+        if path is not None and path.is_file():
+            raw = path.read_text(encoding="utf-8", errors="replace").strip()
+            if raw:
+                tail = raw[-max_chars:]
+                ctx.logs[label] = tail
+                feedback_parts.append(f"\n### {label}\n```text\n{tail[-4000:]}\n```")
+
+    ctx.verification_feedback = "\n".join(feedback_parts)
+    ctx.write(context_file)
+    return ctx
 
 
 def collect_merry_container_env(source_env: Mapping[str, str]) -> dict[str, str]:
@@ -237,6 +372,9 @@ def render_repair_prompt(
 ) -> str:
     """Render a concise, actionable Markdown repair task prompt from FailureContext."""
     allowed = [f"`{ctx.pkg}/`", *(f"`{p}`" for p in cfg.ai_repair.allowed_extra_paths)]
+    editable_smoke = allowed_package_smoke_path(cfg, ctx.pkg)
+    if editable_smoke:
+        allowed.append(f"`{editable_smoke}`")
     spec = cfg.packages.get(ctx.pkg)
     build_params = describe_build_params(cfg, ctx.pkg, live=ctx.live, python_target=ctx.python_target)
     smoke_path = f"/overlay/{spec.smoke_test_script}" if (spec and spec.smoke_test_script) else ""
@@ -269,7 +407,8 @@ def render_repair_prompt(
         smoke_step = "Verify the installed files/binaries work cleanly after emerging."
 
     sections = [
-        f"# Unattended Autonomous Repair Task: `{ctx.pkg}`",
+        f"# Unattended Autonomous Repair Task: `{ctx.pkg}`"
+        + (f" (Verification Feedback Round {ctx.repair_round})" if ctx.repair_round > 1 else ""),
         "",
         "Use the `$gentoo-overlay-repair` skill (`/overlay/.github/autobump/skills/gentoo-overlay-repair/SKILL.md`) for fast triage, decision rules (fix vs already-passing vs external blocker), and Portage verification practices.",
         "",
@@ -290,9 +429,11 @@ def render_repair_prompt(
         "## Context",
         f"- **Package**: `{ctx.pkg}`",
         f"- **Failed stage**: `{ctx.stage}`",
+        *( [f"- **Target architecture**: `{ctx.arch}`"] if ctx.arch else [] ),
         f"- **Version transition**: `{ctx.local_ver}` -> `{ctx.target_ver}`",
         f"- **Latest ebuild**: `{ctx.ebuild_path or '(unknown)'}`",
         f"- **Allowed writable paths**: {', '.join(allowed)}",
+        *( [f"- **Package files**: {', '.join(f'`{f}`' for f in ctx.package_files)}"] if ctx.package_files else [] ),
     ]
     if build_params:
         use_str = " ".join(build_params["use"]) if build_params["use"] else "(default)"
@@ -322,10 +463,18 @@ def render_repair_prompt(
         ctx.summary.strip() or "(no summary)",
         "```",
     ]
+    if ctx.verification_feedback.strip():
+        sections += ["", f"## Clean Verification Feedback (Round {ctx.repair_round})", ctx.verification_feedback.strip()]
     if ctx.issue_comments.strip():
         sections += ["", "## Maintainer Issue Discussion & Hints", ctx.issue_comments.strip()]
     if ctx.ebuild_content.strip():
         sections += ["", f"## Current Ebuild (`{ctx.ebuild_path or ctx.pkg}`)", "```bash", ctx.ebuild_content.strip(), "```"]
+    if ctx.metadata_xml.strip():
+        sections += ["", f"## Package `metadata.xml` (`{ctx.pkg}/metadata.xml`)", "```xml", ctx.metadata_xml.strip(), "```"]
+    if ctx.smoke_test_content.strip():
+        sections += ["", f"## Package Smoke Test (`{ctx.smoke_test_path}`)", "```bash", ctx.smoke_test_content.strip(), "```"]
+    if ctx.manifest_content.strip():
+        sections += ["", f"## Package `Manifest` (`{ctx.pkg}/Manifest`)", "```text", ctx.manifest_content.strip(), "```"]
     if ctx.git_diff.strip():
         sections += ["", "## Current Git Diff", "```diff", ctx.git_diff.strip(), "```"]
     for name, content in ctx.logs.items():
@@ -369,6 +518,9 @@ def build_merry_docker_cmd(
         rel = extra.strip("/")
         if rel and (repo_root / rel).exists():
             cmd.extend(["-v", f"{repo_root / rel}:/overlay/{rel}:rw"])
+    editable_smoke = allowed_package_smoke_path(cfg, pkg)
+    if editable_smoke:
+        cmd.extend(["-v", f"{repo_root / editable_smoke}:/overlay/{editable_smoke}:rw"])
 
     cmd.extend(
         [
@@ -404,12 +556,19 @@ def build_merry_docker_cmd(
     return cmd, cname, pass_env
 
 
-def _fix_host_ownership(repo_root: Path, pkg: str, allowed_extra_paths: tuple[str, ...], image: str) -> None:
+def _fix_host_ownership(
+    repo_root: Path,
+    pkg: str,
+    allowed_extra_paths: tuple[str, ...],
+    image: str,
+    *,
+    extra_files: tuple[str, ...] = (),
+) -> None:
     if os.geteuid() == 0:
         return
     uid_gid = f"{os.getuid()}:{os.getgid()}"
     targets = [repo_root / pkg]
-    for extra in allowed_extra_paths:
+    for extra in (*allowed_extra_paths, *extra_files):
         rel = extra.strip("/")
         if rel and (repo_root / rel).exists():
             targets.append(repo_root / rel)
@@ -548,7 +707,14 @@ def _run_container_merry(
     finally:
         if trace_fh is not None:
             trace_fh.close()
-        _fix_host_ownership(cfg.repo_root, ctx.pkg, cfg.ai_repair.allowed_extra_paths, container_image)
+        smoke_rel = allowed_package_smoke_path(cfg, ctx.pkg)
+        _fix_host_ownership(
+            cfg.repo_root,
+            ctx.pkg,
+            cfg.ai_repair.allowed_extra_paths,
+            container_image,
+            extra_files=(smoke_rel,) if smoke_rel else (),
+        )
 
     if timed_out or proc is None:
         _revert_workspace(cfg.repo_root)
@@ -701,7 +867,13 @@ def run_ai_repair(
         return outcome
 
     changed = changed_files_in_repo(cfg.repo_root)
-    disallowed = validate_allowed_changes(changed, ctx.pkg, cfg.ai_repair.allowed_extra_paths)
+    smoke_rel = allowed_package_smoke_path(cfg, ctx.pkg)
+    disallowed = validate_allowed_changes(
+        changed,
+        ctx.pkg,
+        cfg.ai_repair.allowed_extra_paths,
+        allowed_exact_files=(smoke_rel,) if smoke_rel else (),
+    )
     if disallowed:
         _revert_workspace(cfg.repo_root)
         raise BumpError(

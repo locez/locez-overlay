@@ -471,6 +471,8 @@ def render_health_check_script(
     )
     lines += [
         "FAILURES=()",
+        f"HEALTH_FAIL_TSV={shlex.quote(f'{log_dir}/health-failures.tsv')}",
+        ': > "${HEALTH_FAIL_TSV}"',
         "",
         "echo '=== [1/2] Full-overlay dependency resolution sweep ==='",
     ]
@@ -500,6 +502,7 @@ def render_health_check_script(
             f"  echo '  FAILED: {atom}'",
             f"  tail -n 30 {safe_slug} || true",
             f"  FAILURES+=({shlex.quote('dep-resolve: ' + atom)})",
+            f"  printf 'dep-resolve\\t%s\\t%s\\t%s\\n' {shlex.quote(pkg)} {shlex.quote(atom)} {shlex.quote(f'dep-{spec.slug}.log')} >> \"${{HEALTH_FAIL_TSV}}\"",
             "fi",
         ]
 
@@ -540,6 +543,18 @@ def render_health_check_script(
 
     lines += [
         "",
+        "python3 - <<'PYEOF'",
+        "import json, pathlib",
+        f"tsv = pathlib.Path({f'{log_dir}/health-failures.tsv'!r})",
+        f"out = pathlib.Path({f'{log_dir}/health-failures.json'!r})",
+        "items = []",
+        "if tsv.is_file():",
+        "    for line in tsv.read_text(encoding='utf-8').splitlines():",
+        "        parts = line.split('\\t')",
+        "        if len(parts) == 4:",
+        "            items.append({'kind': parts[0], 'pkg': parts[1], 'slug': parts[1].replace('/', '-'), 'atom': parts[2], 'log_file': parts[3]})",
+        "out.write_text(json.dumps(items, indent=2) + '\\n', encoding='utf-8')",
+        "PYEOF",
         'if [[ "${#FAILURES[@]}" -gt 0 ]]; then',
         '  echo "=== OVERLAY HEALTH FAILURES (${#FAILURES[@]}) ==="',
         '  printf " - %s\\n" "${FAILURES[@]}"',

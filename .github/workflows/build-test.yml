@@ -187,11 +187,37 @@ jobs:
           python-target: ${{ inputs.python_target }}
           log-dir: ${{ runner.temp }}/build-logs
 
-      - name: Upload Portage build logs on failure
+      - name: Collect FailureContext on build failure
+        if: failure()
+        run: |
+          LOG_ARGS=()
+          [ -f "${{ runner.temp }}/build-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/build-logs/console.log")
+          [ -f "${{ runner.temp }}/build-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/build-logs/build.log")
+          [ -f "${{ runner.temp }}/build-logs/emerge-fetch.log" ] && LOG_ARGS+=(--log "emerge_fetch=${{ runner.temp }}/build-logs/emerge-fetch.log")
+          LIVE_FLAG=()
+          [ "${{ inputs.live }}" = "true" ] && LIVE_FLAG=(--live)
+          PY_FLAG=()
+          [ -n "${{ inputs.python_target }}" ] && PY_FLAG=(--python-target "${{ inputs.python_target }}")
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
+            --pkg "${{ matrix.pkg }}" \
+            --stage "build-test" \
+            --arch "${{ matrix.arch }}" \
+            --local-ver "current" \
+            --target-ver "current" \
+            --summary "Gentoo stage3 build/smoke-test failed on ${{ matrix.arch }} (${{ github.event_name }})" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            "${LIVE_FLAG[@]}" \
+            "${PY_FLAG[@]}" \
+            "${LOG_ARGS[@]}" \
+            --out "${{ runner.temp }}/failure-context.json" || true
+
+      - name: Upload FailureContext & Portage build logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: build-logs-${{ matrix.slug }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/build-logs
+          name: failure-context-${{ matrix.slug }}-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/failure-context.json
+            ${{ runner.temp }}/build-logs
           if-no-files-found: ignore
           retention-days: 7

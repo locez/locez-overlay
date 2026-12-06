@@ -16,6 +16,15 @@ on:
         description: "Failure summary / hint for the AI agent"
         required: false
         default: "Manual /ai-fix request"
+      arch:
+        description: "Target runner architecture (auto = infer from issue metadata or default x64)"
+        type: choice
+        required: false
+        default: "auto"
+        options:
+          - "auto"
+          - "x64"
+          - "arm64"
       python_target:
         description: "Optional PYTHON_TARGETS impl (e.g. python3_15)"
         required: false
@@ -27,7 +36,7 @@ on:
         default: false
 
 jobs:
-  repair:
+  plan:
     if: >
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issue_comment' &&
@@ -36,24 +45,34 @@ jobs:
         github.event.comment.author_association == 'MEMBER' ||
         github.event.comment.author_association == 'COLLABORATOR'))
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 180
+    timeout-minutes: 5
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
-      actions: read
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      pkg: ${{ steps.plan.outputs.pkg }}
+      slug: ${{ steps.plan.outputs.slug }}
+      branch: ${{ steps.plan.outputs.branch }}
+      is_pr: ${{ steps.plan.outputs.is_pr }}
+      pr_head_ref: ${{ steps.plan.outputs.pr_head_ref }}
+      pr_base_ref: ${{ steps.plan.outputs.pr_base_ref }}
+      local_ver: ${{ steps.plan.outputs.local_ver }}
+      target: ${{ steps.plan.outputs.target }}
+      orig_run_id: ${{ steps.plan.outputs.orig_run_id }}
+      python_target: ${{ steps.plan.outputs.python_target }}
+      live: ${{ steps.plan.outputs.live }}
+      arch: ${{ steps.plan.outputs.arch }}
+      runner: ${{ steps.plan.outputs.runner }}
+      summary: ${{ steps.plan.outputs.summary }}
 
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.x"
-
-      - name: Parse target package & prepare FailureContext
-        id: prep
+      - name: Resolve package, security boundary & target architecture
+        id: plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
@@ -67,9 +86,9 @@ jobs:
           IS_LIVE="false"
           IS_PR="false"
           TARGET_BRANCH=""
-          DIFF_BASE_ARGS=()
-          ISSUE_BODY_ARGS=()
-          ISSUE_COMMENTS_ARGS=()
+          PR_HEAD_REF=""
+          PR_BASE_REF=""
+          ARCH=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             PKG="${{ inputs.package }}"
             LOCAL_VER="unknown"
@@ -77,10 +96,10 @@ jobs:
             SUMMARY="${{ inputs.summary }}"
             PYTHON_TARGET="${{ inputs.python_target }}"
             IS_LIVE="${{ inputs.live }}"
+            [ "${{ inputs.arch }}" != "auto" ] && ARCH="${{ inputs.arch }}"
           else
             NUM="${{ github.event.issue.number }}"
             printf '%s' "$ISSUE_BODY" > "${{ runner.temp }}/issue-body.md"
-            ISSUE_BODY_ARGS=(--issue-body-file "${{ runner.temp }}/issue-body.md")
 
             if [ "$IS_PR_EVENT" = "true" ]; then
               IS_PR="true"
@@ -95,18 +114,6 @@ jobs:
               git fetch origin "$PR_HEAD_REF" "$PR_BASE_REF"
               git checkout -B "$PR_HEAD_REF" "origin/$PR_HEAD_REF"
               TARGET_BRANCH="$PR_HEAD_REF"
-              DIFF_BASE_ARGS=(--diff-base "origin/$PR_BASE_REF")
-
-              # Combine PR conversation comments, inline code review comments, and review summaries
-              gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUM}/comments" > "${{ runner.temp }}/c1.json" 2>/dev/null || echo '[]' > "${{ runner.temp }}/c1.json"
-              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${NUM}/comments" > "${{ runner.temp }}/c2.json" 2>/dev/null || echo '[]' > "${{ runner.temp }}/c2.json"
-              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${NUM}/reviews" > "${{ runner.temp }}/c3.json" 2>/dev/null || echo '[]' > "${{ runner.temp }}/c3.json"
-              jq -s 'add' "${{ runner.temp }}/c1.json" "${{ runner.temp }}/c2.json" "${{ runner.temp }}/c3.json" > "${{ runner.temp }}/issue-comments.json"
-              ISSUE_COMMENTS_ARGS=(--issue-comments-file "${{ runner.temp }}/issue-comments.json")
-            else
-              if gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUM}/comments" > "${{ runner.temp }}/issue-comments.json" 2>/dev/null; then
-                ISSUE_COMMENTS_ARGS=(--issue-comments-file "${{ runner.temp }}/issue-comments.json")
-              fi
             fi
 
             META=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py parse-issue-meta \
@@ -118,12 +125,18 @@ jobs:
             ORIG_RUN_ID=$(echo "$META" | jq -r '.run_id // empty')
             PYTHON_TARGET=$(echo "$META" | jq -r '.python_target // empty')
             IS_LIVE=$(echo "$META" | jq -r '.live // "false"')
+            ARCH=$(echo "$META" | jq -r '.arch // empty')
+            META_STAGE=$(echo "$META" | jq -r '.stage // empty')
+            if [ -z "$ARCH" ] && [ "$META_STAGE" = "arm64-build-test" ]; then
+              ARCH="arm64"
+            fi
 
-            # Allow explicit `/ai-fix <cat>/<pn>` override in the triggering comment
-            EXPLICIT_PKG=$(printf '%s' "$COMMENT_BODY" | sed -nE 's/.*\/ai-fix[[:space:]]+([a-z0-9_-]+\/[a-zA-Z0-9_+-]+).*/\1/p' | head -n1 || true)
+            # Allow explicit `/ai-fix --arch arm64|x64` and `/ai-fix <cat>/<pn>` overrides in comment
+            EXPLICIT_ARCH=$(printf '%s' "$COMMENT_BODY" | sed -nE 's/.*--arch[=[:space:]]+(x64|arm64)\b.*/\1/p' | head -n1 || true)
+            [ -n "$EXPLICIT_ARCH" ] && ARCH="$EXPLICIT_ARCH"
+            EXPLICIT_PKG=$(printf '%s' "$COMMENT_BODY" | sed -nE 's/.*\/ai-fix([[:space:]]+--arch[=[:space:]]+(x64|arm64))?[[:space:]]+([a-z0-9_-]+\/[a-zA-Z0-9_+-]+).*/\3/p' | head -n1 || true)
             [ -n "$EXPLICIT_PKG" ] && PKG="$EXPLICIT_PKG"
 
-            # On PRs without metadata in body/title, infer package from the PR's changed files
             if [ -z "$PKG" ] && [ "$IS_PR" = "true" ]; then
               CHANGED_JSON=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py changed-packages --base "origin/$PR_BASE_REF")
               CHANGED_COUNT=$(echo "$CHANGED_JSON" | jq 'length')
@@ -141,38 +154,124 @@ jobs:
               SUMMARY="Triggered via /ai-fix on issue #${NUM}: ${ISSUE_TITLE}"
             fi
           fi
+
           if [ -z "$PKG" ]; then
             echo "Could not determine package name from issue/PR metadata, title, or changed files" >&2
             exit 1
           fi
+          [ -z "$ARCH" ] && ARCH="x64"
           SLUG="${PKG//\//-}"
-          [ -z "$TARGET_BRANCH" ] && TARGET_BRANCH="ai-fix/${SLUG}"
+          if [ -z "$TARGET_BRANCH" ]; then
+            TARGET_BRANCH="ai-fix/${SLUG}"
+            [ "$ARCH" = "arm64" ] && TARGET_BRANCH="ai-fix/${SLUG}-arm64"
+          fi
+          if [ "$ARCH" = "arm64" ]; then
+            RUNNER_JSON='["self-hosted","Linux","ARM64"]'
+          else
+            RUNNER_JSON='["self-hosted","Linux","X64"]'
+          fi
+
           echo "pkg=$PKG" >> "$GITHUB_OUTPUT"
           echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
           echo "branch=$TARGET_BRANCH" >> "$GITHUB_OUTPUT"
           echo "is_pr=$IS_PR" >> "$GITHUB_OUTPUT"
+          echo "pr_head_ref=$PR_HEAD_REF" >> "$GITHUB_OUTPUT"
+          echo "pr_base_ref=$PR_BASE_REF" >> "$GITHUB_OUTPUT"
+          echo "local_ver=$LOCAL_VER" >> "$GITHUB_OUTPUT"
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "orig_run_id=$ORIG_RUN_ID" >> "$GITHUB_OUTPUT"
           echo "python_target=$PYTHON_TARGET" >> "$GITHUB_OUTPUT"
           echo "live=$IS_LIVE" >> "$GITHUB_OUTPUT"
+          echo "arch=$ARCH" >> "$GITHUB_OUTPUT"
+          echo "runner=$RUNNER_JSON" >> "$GITHUB_OUTPUT"
+          {
+            echo "summary<<SUMMARY_EOF"
+            printf '%s\n' "$SUMMARY"
+            echo "SUMMARY_EOF"
+          } >> "$GITHUB_OUTPUT"
 
-          BASE_CTX_ARGS=()
-          # Best-effort: download original failure-context artifact from the failed workflow run if still retained
-          if [ -n "$ORIG_RUN_ID" ]; then
-            mkdir -p "${{ runner.temp }}/orig-failure"
-            if gh run download "$ORIG_RUN_ID" -n "failure-context-${SLUG}" -D "${{ runner.temp }}/orig-failure" 2>/dev/null; then
-              if [ -f "${{ runner.temp }}/orig-failure/failure-context.json" ]; then
-                BASE_CTX_ARGS=(--base-context "${{ runner.temp }}/orig-failure/failure-context.json")
-                echo "Restored original failure-context.json from workflow run ${ORIG_RUN_ID}."
+  repair:
+    name: ai-repair (${{ needs.plan.outputs.pkg }}, ${{ needs.plan.outputs.arch }})
+    needs: plan
+    runs-on: ${{ fromJson(needs.plan.outputs.runner) }}
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Prepare PR branch & FailureContext
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          SUMMARY: ${{ needs.plan.outputs.summary }}
+        run: |
+          set -euo pipefail
+          PKG="${{ needs.plan.outputs.pkg }}"
+          SLUG="${{ needs.plan.outputs.slug }}"
+          ARCH="${{ needs.plan.outputs.arch }}"
+          IS_PR="${{ needs.plan.outputs.is_pr }}"
+          PR_HEAD_REF="${{ needs.plan.outputs.pr_head_ref }}"
+          PR_BASE_REF="${{ needs.plan.outputs.pr_base_ref }}"
+          ORIG_RUN_ID="${{ needs.plan.outputs.orig_run_id }}"
+          PYTHON_TARGET="${{ needs.plan.outputs.python_target }}"
+          IS_LIVE="${{ needs.plan.outputs.live }}"
+
+          DIFF_BASE_ARGS=()
+          ISSUE_BODY_ARGS=()
+          ISSUE_COMMENTS_ARGS=()
+          if [ "${{ github.event_name }}" = "issue_comment" ]; then
+            NUM="${{ github.event.issue.number }}"
+            printf '%s' "$ISSUE_BODY" > "${{ runner.temp }}/issue-body.md"
+            ISSUE_BODY_ARGS=(--issue-body-file "${{ runner.temp }}/issue-body.md")
+            if [ "$IS_PR" = "true" ]; then
+              git fetch origin "$PR_HEAD_REF" "$PR_BASE_REF"
+              git checkout -B "$PR_HEAD_REF" "origin/$PR_HEAD_REF"
+              DIFF_BASE_ARGS=(--diff-base "origin/$PR_BASE_REF")
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUM}/comments" > "${{ runner.temp }}/c1.json" 2>/dev/null || echo '[]' > "${{ runner.temp }}/c1.json"
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${NUM}/comments" > "${{ runner.temp }}/c2.json" 2>/dev/null || echo '[]' > "${{ runner.temp }}/c2.json"
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${NUM}/reviews" > "${{ runner.temp }}/c3.json" 2>/dev/null || echo '[]' > "${{ runner.temp }}/c3.json"
+              jq -s 'add' "${{ runner.temp }}/c1.json" "${{ runner.temp }}/c2.json" "${{ runner.temp }}/c3.json" > "${{ runner.temp }}/issue-comments.json"
+              ISSUE_COMMENTS_ARGS=(--issue-comments-file "${{ runner.temp }}/issue-comments.json")
+            else
+              if gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUM}/comments" > "${{ runner.temp }}/issue-comments.json" 2>/dev/null; then
+                ISSUE_COMMENTS_ARGS=(--issue-comments-file "${{ runner.temp }}/issue-comments.json")
               fi
             fi
+          fi
+
+          BASE_CTX_ARGS=()
+          # Best-effort: restore arch-specific or legacy failure-context artifact from original failed workflow run
+          if [ -n "$ORIG_RUN_ID" ]; then
+            mkdir -p "${{ runner.temp }}/orig-failure"
+            for ART_NAME in "failure-context-${SLUG}-${ARCH}" "failure-context-${SLUG}"; do
+              if gh run download "$ORIG_RUN_ID" -n "$ART_NAME" -D "${{ runner.temp }}/orig-failure" 2>/dev/null; then
+                if [ -f "${{ runner.temp }}/orig-failure/failure-context.json" ]; then
+                  BASE_CTX_ARGS=(--base-context "${{ runner.temp }}/orig-failure/failure-context.json")
+                  echo "Restored original failure-context.json (${ART_NAME}) from workflow run ${ORIG_RUN_ID}."
+                  break
+                fi
+              fi
+            done
           fi
 
           CTX_ARGS=(
             collect-context
             --pkg "$PKG"
             --stage "$([ "$IS_PR" = "true" ] && echo "pr-review-ai-fix" || echo "manual-ai-fix")"
-            --local-ver "${LOCAL_VER:-unknown}"
-            --target-ver "${TARGET:-latest}"
+            --arch "$ARCH"
+            --local-ver "${{ needs.plan.outputs.local_ver }}"
+            --target-ver "${{ needs.plan.outputs.target || 'latest' }}"
             --summary "$SUMMARY"
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             "${BASE_CTX_ARGS[@]}"
@@ -188,25 +287,27 @@ jobs:
       - name: Run guarded AI repair, verify & open Draft PR
         uses: ./.github/actions/ai-repair-flow
         with:
-          package: ${{ steps.prep.outputs.pkg }}
+          package: ${{ needs.plan.outputs.pkg }}
           context-file: ${{ runner.temp }}/failure-context.json
-          branch: ${{ steps.prep.outputs.branch }}
-          commit-message: "${{ steps.prep.outputs.pkg }}: AI-assisted repair"
-          pr-title: "[AI Draft] ${{ steps.prep.outputs.pkg }}: automated repair"
+          branch: ${{ needs.plan.outputs.branch }}
+          commit-message: "${{ needs.plan.outputs.pkg }}: AI-assisted repair"
+          pr-title: "[AI Draft] ${{ needs.plan.outputs.pkg }}: automated repair"
           pr-body: |
-            Triggered via `/ai-fix`.
+            Triggered via `/ai-fix` (`${{ needs.plan.outputs.arch }}`).
 
             - Containerized Gentoo `stage3` repair with read-only mount & credential isolation
             - File-scope guardrails passed
             - Clean `pkgcheck` & Gentoo `stage3` build/smoke tests passed
             - **Manual review required**
             - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          notify-title: "AI Draft PR ready"
-          python-target: ${{ steps.prep.outputs.python_target }}
-          live: ${{ steps.prep.outputs.live }}
+          notify-title: "AI Draft PR ready (${{ needs.plan.outputs.arch }})"
+          trigger: manual
+          stage: ${{ needs.plan.outputs.is_pr == 'true' && 'pr-review-ai-fix' || 'manual-ai-fix' }}
+          python-target: ${{ needs.plan.outputs.python_target }}
+          live: ${{ needs.plan.outputs.live }}
           log-dir: ${{ runner.temp }}/ai-build-logs
           issue-number: ${{ github.event_name == 'issue_comment' && github.event.issue.number || '' }}
-          is-pr: ${{ steps.prep.outputs.is_pr }}
+          is-pr: ${{ needs.plan.outputs.is_pr }}
           force: "true"
           strict: "true"
           merry-version: ${{ secrets.MERRY_VERSION }}

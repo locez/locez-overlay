@@ -73,11 +73,12 @@ def extract_issue_failure_info(issue_body: str) -> dict[str, str]:
 @dataclass
 class FailureContext:
     pkg: str
-    stage: str  # detect | bump | pkgcheck | build-test | pr-merge | weekly-health
+    stage: str  # detect | bump | pkgcheck | build-test | arm64-build-test | pr-merge | weekly-live | weekly-health
     local_ver: str
     target_ver: str
     summary: str
     run_url: str = ""
+    arch: str = ""
     ebuild_path: str = ""
     ebuild_content: str = ""
     git_diff: str = ""
@@ -85,6 +86,13 @@ class FailureContext:
     issue_comments: str = ""
     python_target: str = ""
     live: bool = False
+    package_files: list[str] = field(default_factory=list)
+    metadata_xml: str = ""
+    manifest_content: str = ""
+    smoke_test_path: str = ""
+    smoke_test_content: str = ""
+    verification_feedback: str = ""
+    repair_round: int = 1
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_json(self) -> str:
@@ -98,7 +106,8 @@ class FailureContext:
     @classmethod
     def from_file(cls, path: Path) -> FailureContext:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return cls(**data)
+        known = cls.__dataclass_fields__
+        return cls(**{k: v for k, v in data.items() if k in known})
 
 
 def _select_latest_ebuild(repo_root: Path, pkg: str) -> Path | None:
@@ -119,23 +128,47 @@ def collect_failure_context(
     target_ver: str,
     summary: str,
     run_url: str = "",
+    arch: str = "",
     log_files: dict[str, Path] | None = None,
     issue_body: str = "",
     issue_comments: str = "",
     diff_base: str = "",
     python_target: str = "",
     live: bool = False,
+    smoke_test_rel: str = "",
     max_log_chars: int = 8000,
 ) -> FailureContext:
     ebuild_path = ""
     ebuild_content = ""
     latest = _select_latest_ebuild(repo_root, pkg)
+    if live:
+        pn = pkg.split("/", 1)[1]
+        live_eb = repo_root / pkg / f"{pn}-9999.ebuild"
+        if live_eb.is_file():
+            latest = live_eb
     if latest is not None:
         ebuild_path = str(latest.relative_to(repo_root))
         ebuild_content = latest.read_text(encoding="utf-8", errors="replace")[:12000]
 
+    pdir = repo_root / pkg
+    package_files: list[str] = []
+    if pdir.is_dir():
+        package_files = sorted(str(p.relative_to(repo_root)) for p in pdir.rglob("*") if p.is_file())[:40]
+    meta_xml_path = pdir / "metadata.xml"
+    metadata_xml = meta_xml_path.read_text(encoding="utf-8", errors="replace")[:3000] if meta_xml_path.is_file() else ""
+    manifest_path = pdir / "Manifest"
+    manifest_content = manifest_path.read_text(encoding="utf-8", errors="replace")[:3000] if manifest_path.is_file() else ""
+
+    eff_smoke_rel = smoke_test_rel or f".github/smoke/{pkg}.sh"
+    smoke_path = repo_root / eff_smoke_rel
+    smoke_test_path = eff_smoke_rel if smoke_path.is_file() else ""
+    smoke_test_content = smoke_path.read_text(encoding="utf-8", errors="replace")[:3000] if smoke_path.is_file() else ""
+
     git_diff = ""
-    diff_cmd = ["git", "diff", f"{diff_base}...HEAD", "--", pkg] if diff_base else ["git", "diff", "--", pkg]
+    diff_targets = [pkg]
+    if smoke_test_path:
+        diff_targets.append(smoke_test_path)
+    diff_cmd = ["git", "diff", f"{diff_base}...HEAD", "--", *diff_targets] if diff_base else ["git", "diff", "--", *diff_targets]
     try:
         res = subprocess.run(
             diff_cmd,
@@ -169,6 +202,7 @@ def collect_failure_context(
         target_ver=target_ver,
         summary=eff_summary,
         run_url=run_url,
+        arch=arch,
         ebuild_path=ebuild_path,
         ebuild_content=ebuild_content,
         git_diff=git_diff,
@@ -176,4 +210,9 @@ def collect_failure_context(
         issue_comments=issue_comments,
         python_target=python_target,
         live=live,
+        package_files=package_files,
+        metadata_xml=metadata_xml,
+        manifest_content=manifest_content,
+        smoke_test_path=smoke_test_path,
+        smoke_test_content=smoke_test_content,
     )

@@ -204,10 +204,12 @@ jobs:
           LOG_ARGS=()
           [ -f "${{ runner.temp }}/build-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/build-logs/console.log")
           [ -f "${{ runner.temp }}/build-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/build-logs/build.log")
+          [ -f "${{ runner.temp }}/build-logs/emerge-fetch.log" ] && LOG_ARGS+=(--log "emerge_fetch=${{ runner.temp }}/build-logs/emerge-fetch.log")
 
           PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
             --pkg "$PKG" \
             --stage "$STAGE" \
+            --arch x64 \
             --local-ver "$LOCAL_VER" \
             --target-ver "$NEW_VER" \
             --summary "$SUMMARY" \
@@ -223,15 +225,21 @@ jobs:
             --local-ver "$LOCAL_VER" \
             --target-ver "$NEW_VER" \
             --stage "$STAGE" \
+            --arch x64 \
             --log-file "${{ runner.temp }}/build-logs/build.log" \
             --log-file "${{ runner.temp }}/build-logs/console.log" \
-            --run-url "$RUN_URL"
+            --run-url "$RUN_URL" \
+            --result-file "${{ runner.temp }}/notify-result.json"
+
+          echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
+          echo "notify_action=$(jq -r '.github.action // ""' "${{ runner.temp }}/notify-result.json" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          echo "issue_number=$(jq -r '.github.number // ""' "${{ runner.temp }}/notify-result.json" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
 
       - name: Upload FailureContext artifact
         if: steps.on_fail.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
-          name: failure-context-${{ inputs.slug }}
+          name: failure-context-${{ inputs.slug }}-x64
           path: |
             ${{ runner.temp }}/failure-context.json
             ${{ runner.temp }}/build-logs
@@ -256,6 +264,10 @@ jobs:
             - **Manual review required** (AI PRs are never auto-merged)
             - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           notify-title: "AI Draft PR ready for ${{ steps.bump.outputs.target_ver }}"
+          trigger: autobump
+          stage: ${{ steps.on_fail.outputs.stage }}
+          notify-action: ${{ steps.on_fail.outputs.notify_action }}
+          issue-number: ${{ steps.on_fail.outputs.issue_number }}
           distdir: ${{ runner.temp }}/bump-distfiles
           failure-image: ${{ steps.build_test.outputs.failure-image }}
           tree-dir: ${{ steps.build_test.outputs.tree-dir }}
@@ -288,7 +300,7 @@ jobs:
     needs: bump-and-verify-x64
     if: needs.bump-and-verify-x64.outputs.ready_for_arm64 == 'true'
     runs-on: [self-hosted, Linux, ARM64]
-    timeout-minutes: 90
+    timeout-minutes: 150
 
     steps:
       - name: Checkout bumped PR branch on ARM64 runner
@@ -305,6 +317,7 @@ jobs:
         with:
           package: ${{ inputs.pkg }}
           log-dir: ${{ runner.temp }}/arm64-build-logs
+          save-failure-image: ai-repair-scene-${{ inputs.slug }}-arm64
 
       - name: Auto-merge PR after both X64 and ARM64 pass
         if: steps.arm64_build.outcome == 'success' && needs.bump-and-verify-x64.outputs.policy == 'auto-merge'
@@ -327,16 +340,8 @@ jobs:
             --notify-title "${{ inputs.local_ver }} -> ${NEW_VER} merged (X64 + ARM64)" \
             --run-url "$RUN_URL"
 
-      - name: Upload ARM64 build logs on failure
-        if: always() && steps.arm64_build.outcome != 'success' && steps.arm64_build.outcome != 'skipped'
-        uses: actions/upload-artifact@v7
-        with:
-          name: arm64-build-logs-${{ inputs.slug }}
-          path: ${{ runner.temp }}/arm64-build-logs
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Notify on ARM64 verification failure
+      - name: Collect ARM64 FailureContext & notify (GitHub + Telegram)
+        id: arm64_fail
         if: always() && steps.arm64_build.outcome != 'success' && steps.arm64_build.outcome != 'skipped'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -346,15 +351,97 @@ jobs:
           NEW_VER="${{ needs.bump-and-verify-x64.outputs.target_ver }}"
           PR_URL="${{ needs.bump-and-verify-x64.outputs.pr_url }}"
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          SUMMARY="X64 passed (PR ${PR_URL} left open), but ARM64 Gentoo stage3 build/smoke test failed."
+
+          LOG_ARGS=()
+          [ -f "${{ runner.temp }}/arm64-build-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/arm64-build-logs/console.log")
+          [ -f "${{ runner.temp }}/arm64-build-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/arm64-build-logs/build.log")
+          [ -f "${{ runner.temp }}/arm64-build-logs/emerge-fetch.log" ] && LOG_ARGS+=(--log "emerge_fetch=${{ runner.temp }}/arm64-build-logs/emerge-fetch.log")
+
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
+            --pkg "${{ inputs.pkg }}" \
+            --stage "arm64-build-test" \
+            --arch arm64 \
+            --local-ver "${{ inputs.local_ver }}" \
+            --target-ver "$NEW_VER" \
+            --summary "$SUMMARY" \
+            --run-url "$RUN_URL" \
+            --diff-base "origin/master" \
+            "${LOG_ARGS[@]}" \
+            --out "${{ runner.temp }}/failure-context.json"
+
           PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py notify \
             --event failed \
             --pkg "${{ inputs.pkg }}" \
             --title "${{ inputs.local_ver }} -> ${NEW_VER} (arm64 build-test failed)" \
-            --detail "X64 passed (PR ${PR_URL} left open), but ARM64 Gentoo stage3 build/smoke test failed." \
+            --detail "$SUMMARY" \
             --local-ver "${{ inputs.local_ver }}" \
             --target-ver "$NEW_VER" \
             --stage "arm64-build-test" \
+            --arch arm64 \
             --log-file "${{ runner.temp }}/arm64-build-logs/build.log" \
             --log-file "${{ runner.temp }}/arm64-build-logs/console.log" \
-            --run-url "$RUN_URL"
-          exit 1
+            --run-url "$RUN_URL" \
+            --result-file "${{ runner.temp }}/arm64-notify-result.json"
+
+          echo "notify_action=$(jq -r '.github.action // ""' "${{ runner.temp }}/arm64-notify-result.json" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          echo "issue_number=$(jq -r '.github.number // ""' "${{ runner.temp }}/arm64-notify-result.json" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload ARM64 FailureContext & build logs on failure
+        if: always() && steps.arm64_fail.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: failure-context-${{ inputs.slug }}-arm64
+          path: |
+            ${{ runner.temp }}/failure-context.json
+            ${{ runner.temp }}/arm64-build-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Attempt ARM64 AI repair (Draft PR only, never auto-merge)
+        if: steps.arm64_fail.outcome == 'success'
+        uses: ./.github/actions/ai-repair-flow
+        with:
+          package: ${{ inputs.pkg }}
+          context-file: ${{ runner.temp }}/failure-context.json
+          branch: ai-fix/${{ inputs.slug }}-arm64
+          commit-message: "${{ inputs.pkg }}: AI-assisted ARM64 repair for ${{ needs.bump-and-verify-x64.outputs.target_ver }}"
+          pr-title: "[AI Draft] ${{ inputs.pkg }}: repair ARM64 build for ${{ needs.bump-and-verify-x64.outputs.target_ver }}"
+          pr-body: |
+            AI-assisted ARM64 repair candidate for `${{ inputs.pkg }}` (`${{ needs.bump-and-verify-x64.outputs.target_ver }}`).
+
+            - Containerized ARM64 Gentoo `stage3` repair with read-only mount & credential isolation
+            - Guardrails verified (only package files modified)
+            - Clean `pkgcheck` & ARM64 Gentoo `stage3` build/smoke test passed
+            - **Manual review required** (AI PRs are never auto-merged)
+            - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          notify-title: "AI Draft PR ready for ARM64 ${{ needs.bump-and-verify-x64.outputs.target_ver }}"
+          trigger: autobump-arm64
+          stage: arm64-build-test
+          notify-action: ${{ steps.arm64_fail.outputs.notify_action }}
+          issue-number: ${{ steps.arm64_fail.outputs.issue_number }}
+          failure-image: ${{ steps.arm64_build.outputs.failure-image }}
+          tree-dir: ${{ steps.arm64_build.outputs.tree-dir }}
+          binpkg-dir: ${{ steps.arm64_build.outputs.binpkg-dir }}
+          log-dir: ${{ runner.temp }}/ai-arm64-build-logs
+          merry-version: ${{ secrets.MERRY_VERSION }}
+          merry-model: ${{ secrets.MERRY_MODEL }}
+          merry-reasoning-effort: ${{ secrets.MERRY_REASONING_EFFORT }}
+          merry-service-tier: ${{ secrets.MERRY_SERVICE_TIER }}
+          merry-context-window-tokens: ${{ secrets.MERRY_CONTEXT_WINDOW_TOKENS }}
+          merry-provider: ${{ secrets.MERRY_PROVIDER }}
+          merry-base-url: ${{ secrets.MERRY_BASE_URL }}
+          merry-provider-type: ${{ secrets.MERRY_PROVIDER_TYPE }}
+          merry-provider-protocol: ${{ secrets.MERRY_PROVIDER_PROTOCOL }}
+          merry-anthropic-api-version: ${{ secrets.MERRY_ANTHROPIC_API_VERSION }}
+          merry-anthropic-max-output-tokens: ${{ secrets.MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS }}
+          merry-api-key: ${{ secrets.MERRY_API_KEY }}
+          ai-repair-cmd: ${{ secrets.AI_REPAIR_CMD }}
+          ai-repair-api-key: ${{ secrets.AI_REPAIR_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+      - name: Mark failed ARM64 job
+        if: always() && steps.arm64_build.outcome != 'success' && steps.arm64_build.outcome != 'skipped'
+        run: exit 1

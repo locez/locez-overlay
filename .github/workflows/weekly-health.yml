@@ -21,6 +21,9 @@ jobs:
     permissions:
       contents: read
       issues: write
+    outputs:
+      repair_matrix: ${{ steps.plan_repair.outputs.matrix }}
+      has_repair_targets: ${{ steps.plan_repair.outputs.has_targets }}
 
     steps:
       - uses: actions/checkout@v7
@@ -54,6 +57,26 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Plan bounded AI repair targets for failing dep-resolve packages
+        id: plan_repair
+        if: steps.health.outcome != 'success'
+        run: |
+          set -euo pipefail
+          FAIL_JSON="${{ runner.temp }}/health-logs/health-failures.json"
+          INFO=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py config-info)
+          ENABLED=$(echo "$INFO" | jq -r '.ai_repair.enabled')
+          HAS_TRIGGER=$(echo "$INFO" | jq -r '.ai_repair.auto_triggers | index("weekly-health") != null')
+          MAX_REPAIRS=$(echo "$INFO" | jq -r '.ai_repair.max_auto_repairs_per_run // 3')
+          if [ "$ENABLED" = "true" ] && [ "$HAS_TRIGGER" = "true" ] && [ -s "$FAIL_JSON" ]; then
+            MATRIX=$(jq -c --argjson lim "$MAX_REPAIRS" '[.[] | select(.kind == "dep-resolve")] | .[:$lim]' "$FAIL_JSON")
+            COUNT=$(echo "$MATRIX" | jq 'length')
+            echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+            echo "has_targets=$([ "$COUNT" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix=[]" >> "$GITHUB_OUTPUT"
+            echo "has_targets=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Notify on overlay health failure
         if: steps.health.outcome != 'success'
         env:
@@ -68,8 +91,87 @@ jobs:
             --title "Weekly dep-resolve / URL signer health check failed" \
             --detail "$TAIL" \
             --stage "weekly-health" \
+            --arch x64 \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           exit 1
+
+  health-ai-repair:
+    name: health-ai-repair (${{ matrix.pkg }})
+    needs: overlay-health
+    if: always() && needs.overlay-health.outputs.has_repair_targets == 'true'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 150
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.overlay-health.outputs.repair_matrix) }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: overlay-health-logs
+          path: ${{ runner.temp }}/health-logs
+
+      - name: Collect FailureContext for dep-resolve failure
+        run: |
+          LOG_ARGS=()
+          [ -f "${{ runner.temp }}/health-logs/${{ matrix.log_file }}" ] && LOG_ARGS+=(--log "dep_resolve=${{ runner.temp }}/health-logs/${{ matrix.log_file }}")
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
+            --pkg "${{ matrix.pkg }}" \
+            --stage "weekly-health" \
+            --arch x64 \
+            --local-ver "${{ matrix.atom }}" \
+            --target-ver "${{ matrix.atom }}" \
+            --summary "Weekly overlay health dep-resolve failed for ${{ matrix.atom }}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            "${LOG_ARGS[@]}" \
+            --out "${{ runner.temp }}/failure-context.json"
+
+      - name: Attempt AI repair for dep-resolve failure (Draft PR only)
+        uses: ./.github/actions/ai-repair-flow
+        with:
+          package: ${{ matrix.pkg }}
+          context-file: ${{ runner.temp }}/failure-context.json
+          branch: ai-fix/${{ matrix.slug }}-health
+          commit-message: "${{ matrix.pkg }}: AI-assisted dep-resolve health fix"
+          pr-title: "[AI Draft] ${{ matrix.pkg }}: fix weekly dep-resolve failure"
+          pr-body: |
+            AI-assisted repair candidate for weekly overlay `dep-resolve` failure on `${{ matrix.atom }}`.
+
+            - Containerized Gentoo `stage3` repair with read-only mount & credential isolation
+            - Guardrails verified (only package files modified)
+            - Clean `pkgcheck` & Gentoo `stage3` build/smoke test passed
+            - **Manual review required** (AI PRs are never auto-merged)
+            - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          notify-title: "AI Draft PR ready for weekly dep-resolve failure"
+          trigger: weekly-health
+          stage: weekly-health
+          log-dir: ${{ runner.temp }}/ai-health-logs
+          merry-version: ${{ secrets.MERRY_VERSION }}
+          merry-model: ${{ secrets.MERRY_MODEL }}
+          merry-reasoning-effort: ${{ secrets.MERRY_REASONING_EFFORT }}
+          merry-service-tier: ${{ secrets.MERRY_SERVICE_TIER }}
+          merry-context-window-tokens: ${{ secrets.MERRY_CONTEXT_WINDOW_TOKENS }}
+          merry-provider: ${{ secrets.MERRY_PROVIDER }}
+          merry-base-url: ${{ secrets.MERRY_BASE_URL }}
+          merry-provider-type: ${{ secrets.MERRY_PROVIDER_TYPE }}
+          merry-provider-protocol: ${{ secrets.MERRY_PROVIDER_PROTOCOL }}
+          merry-anthropic-api-version: ${{ secrets.MERRY_ANTHROPIC_API_VERSION }}
+          merry-anthropic-max-output-tokens: ${{ secrets.MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS }}
+          merry-api-key: ${{ secrets.MERRY_API_KEY }}
+          ai-repair-cmd: ${{ secrets.AI_REPAIR_CMD }}
+          ai-repair-api-key: ${{ secrets.AI_REPAIR_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
 
   plan-live:
     if: github.event_name != 'workflow_dispatch' || inputs.include_live == true
@@ -107,9 +209,10 @@ jobs:
     needs: plan-live
     if: needs.plan-live.outputs.has_live == 'true'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
-      contents: read
+      contents: write
+      pull-requests: write
       issues: write
     strategy:
       fail-fast: false
@@ -118,6 +221,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Build & smoke-test 9999 live ebuild in Gentoo stage3
         id: test
@@ -128,6 +233,7 @@ jobs:
           package: ${{ matrix.pkg }}
           live: "true"
           log-dir: ${{ runner.temp }}/live-logs
+          save-failure-image: ai-repair-scene-${{ matrix.slug }}-live-${{ matrix.arch }}
 
       - name: Auto-close stale 9999 live failure issue on success
         if: steps.test.outcome == 'success'
@@ -140,29 +246,105 @@ jobs:
             --stage "weekly-live" \
             --comment "Resolved: 9999 live ebuild build/test passed on ${{ matrix.arch }} (${RUN_URL})."
 
-      - name: Upload live build logs on failure
-        if: steps.test.outcome != 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: live-logs-${{ matrix.slug }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/live-logs
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Notify on 9999 live build regression
-        if: steps.test.outcome != 'success'
+      - name: Collect 9999 live FailureContext & notify
+        id: live_fail
+        if: always() && steps.test.outcome != 'success' && steps.test.outcome != 'skipped'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           TAIL=$(tail -n 60 "${{ runner.temp }}/live-logs/console.log" 2>/dev/null || echo "Live build failed")
+          LOG_ARGS=()
+          [ -f "${{ runner.temp }}/live-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/live-logs/console.log")
+          [ -f "${{ runner.temp }}/live-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/live-logs/build.log")
+          [ -f "${{ runner.temp }}/live-logs/emerge-fetch.log" ] && LOG_ARGS+=(--log "emerge_fetch=${{ runner.temp }}/live-logs/emerge-fetch.log")
+
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py collect-context \
+            --pkg "${{ matrix.pkg }}" \
+            --stage "weekly-live" \
+            --arch "${{ matrix.arch }}" \
+            --local-ver "9999" \
+            --target-ver "9999" \
+            --summary "9999 live ebuild build/test failed on ${{ matrix.arch }}" \
+            --run-url "$RUN_URL" \
+            --live \
+            "${LOG_ARGS[@]}" \
+            --out "${{ runner.temp }}/failure-context.json"
+
           PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py notify \
             --event health_alert \
             --pkg "${{ matrix.pkg }}" \
             --title "9999 live ebuild build/test failed (${{ matrix.arch }})" \
             --detail "$TAIL" \
             --stage "weekly-live" \
+            --arch "${{ matrix.arch }}" \
             --live \
-            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          exit 1
+            --log-file "${{ runner.temp }}/live-logs/build.log" \
+            --log-file "${{ runner.temp }}/live-logs/console.log" \
+            --run-url "$RUN_URL" \
+            --result-file "${{ runner.temp }}/live-notify-result.json"
+
+          echo "notify_action=$(jq -r '.github.action // ""' "${{ runner.temp }}/live-notify-result.json" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          echo "issue_number=$(jq -r '.github.number // ""' "${{ runner.temp }}/live-notify-result.json" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload live FailureContext & build logs on failure
+        if: always() && steps.live_fail.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: failure-context-${{ matrix.slug }}-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/failure-context.json
+            ${{ runner.temp }}/live-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Attempt AI repair for 9999 live regression (Draft PR only)
+        if: steps.live_fail.outcome == 'success'
+        uses: ./.github/actions/ai-repair-flow
+        with:
+          package: ${{ matrix.pkg }}
+          context-file: ${{ runner.temp }}/failure-context.json
+          branch: ai-fix/${{ matrix.slug }}-live-${{ matrix.arch }}
+          commit-message: "${{ matrix.pkg }}: AI-assisted 9999 live ebuild fix (${{ matrix.arch }})"
+          pr-title: "[AI Draft] ${{ matrix.pkg }}: repair 9999 live build (${{ matrix.arch }})"
+          pr-body: |
+            AI-assisted repair candidate for `${{ matrix.pkg }}-9999` on `${{ matrix.arch }}`.
+
+            - Containerized Gentoo `stage3` repair with read-only mount & credential isolation
+            - Guardrails verified (only package files modified)
+            - Clean `pkgcheck` & Gentoo `stage3` build/smoke test passed
+            - **Manual review required** (AI PRs are never auto-merged)
+            - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          notify-title: "AI Draft PR ready for 9999 live (${{ matrix.arch }})"
+          trigger: weekly-live
+          stage: weekly-live
+          live: "true"
+          notify-action: ${{ steps.live_fail.outputs.notify_action }}
+          issue-number: ${{ steps.live_fail.outputs.issue_number }}
+          failure-image: ${{ steps.test.outputs.failure-image }}
+          tree-dir: ${{ steps.test.outputs.tree-dir }}
+          binpkg-dir: ${{ steps.test.outputs.binpkg-dir }}
+          log-dir: ${{ runner.temp }}/ai-live-logs
+          merry-version: ${{ secrets.MERRY_VERSION }}
+          merry-model: ${{ secrets.MERRY_MODEL }}
+          merry-reasoning-effort: ${{ secrets.MERRY_REASONING_EFFORT }}
+          merry-service-tier: ${{ secrets.MERRY_SERVICE_TIER }}
+          merry-context-window-tokens: ${{ secrets.MERRY_CONTEXT_WINDOW_TOKENS }}
+          merry-provider: ${{ secrets.MERRY_PROVIDER }}
+          merry-base-url: ${{ secrets.MERRY_BASE_URL }}
+          merry-provider-type: ${{ secrets.MERRY_PROVIDER_TYPE }}
+          merry-provider-protocol: ${{ secrets.MERRY_PROVIDER_PROTOCOL }}
+          merry-anthropic-api-version: ${{ secrets.MERRY_ANTHROPIC_API_VERSION }}
+          merry-anthropic-max-output-tokens: ${{ secrets.MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS }}
+          merry-api-key: ${{ secrets.MERRY_API_KEY }}
+          ai-repair-cmd: ${{ secrets.AI_REPAIR_CMD }}
+          ai-repair-api-key: ${{ secrets.AI_REPAIR_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+      - name: Mark failed live build job
+        if: always() && steps.test.outcome != 'success' && steps.test.outcome != 'skipped'
+        run: exit 1

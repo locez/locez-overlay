@@ -20,7 +20,7 @@ This document is the primary operating manual for human maintainers and AI codin
   - `overlay.distfiles_repo` (`locez/locez-overlay-distfiles`) — Dedicated public GitHub repo hosting Go/Rust/Zig `${P}-deps.tar.xz` tarballs under release tag `${CATEGORY}-${PN}-${PV}`.
   - `.github/autobump/tests/test_engine.py` — Zero-dependency `unittest` suite (also enforces architectural guardrails & Python↔Worker signing contracts).
   - `.github/actions/gentoo-build-test/action.yml` — Reusable Composite Action running real `gentoo/stage3` builds + smoke tests (`mode: build-test`) or full-overlay dep-resolve + URL probes (`mode: health-check`) with daily Portage tree cache and weekly CI binpkg cache.
-  - `.github/actions/ai-repair-flow/action.yml` — Reusable Composite Action encapsulating guarded AI repair -> `pkgcheck` -> `stage3` -> Draft PR & notification.
+  - `.github/actions/ai-repair-flow/action.yml` — Reusable Composite Action encapsulating policy/dedup gating (`ai-repair-gate`) -> local cache + cached `merry` -> isolated stage3 repair -> 2-round closed-loop `pkgcheck` + clean `stage3` verification -> Draft PR & notification.
   - `.github/workflows/`:
     - `pkgcheck.yml` — Unit tests + Worker tests + YAML syntax check + `pkgcheck` (offline on push/PR, `--net` on weekly schedule).
     - `build-test.yml` — Real `gentoo/stage3` build & smoke-test for changed packages on PRs and direct pushes to `master` (skipping `github-actions[bot]` events; plus manual `workflow_dispatch` and `workflow_call`).
@@ -28,7 +28,7 @@ This document is the primary operating manual for human maintainers and AI codin
     - `python-compat.yml` — Weekly/manual `PYTHON_COMPAT` sync against official Gentoo `profiles/desc/python_targets.desc` (adds latest active `python3_X`, drops EOL targets, verifies via `pkgcheck` + `stage3`, auto-merges on pass).
     - `weekly-health.yml` — Weekly full-overlay `dep-resolve` sweep + signer/upstream URL health probes (`gentoo-build-test` `mode: health-check`) and `9999` live ebuild builds across supported arches.
     - `build-deps.yml` — Maintainer-triggered (`/build-deps` PR comment or `workflow_dispatch`) Go/Rust/Zig `${P}-deps.tar.xz` builder on ephemeral `ubuntu-latest` that resolves `__DEPS_TARBALL_URI__` placeholders, skips already-hosted tarballs, verifies via `pkgcheck` + `stage3`, and pushes the updated ebuild + `Manifest` back to the PR.
-    - `ai-repair.yml` — Manual `/ai-fix` Issue comment trigger using `parse-issue-meta` + `ai-repair-flow` (Draft PR only).
+    - `ai-repair.yml` — Manual `/ai-fix` Issue/PR comment & `workflow_dispatch` trigger with arch-aware `plan` -> `repair` routing (`x64` or `arm64` via `<!-- autobump-meta -->` or `--arch`) using `parse-issue-meta` + `ai-repair-flow` (Draft PR only).
 
 ---
 
@@ -260,7 +260,7 @@ Preserve these invariants when editing `.github/autobump/`, `.github/actions/`, 
 6. **Notification & AI Repair Guardrails**:
    - Missing optional secrets (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `AI_REPAIR_CMD`, `AI_REPAIR_API_KEY`) must no-op cleanly without failing CI.
    - GitHub failure Issues are deduplicated per `(pkg, title)` under label `autobump-failed`, embed `<!-- autobump-meta -->`, and auto-close when the package passes and merges.
-   - **AI Repair MUST NEVER auto-merge**: `mode = "draft-pr"` only, strictly restricted to `<category>/<package>/` + `ai_repair.allowed_extra_paths` (`licenses/`), and must pass both `pkgcheck` and `stage3` build/smoke-test before opening a Draft PR.
+   - **AI Repair MUST NEVER auto-merge**: `mode = "draft-pr"` only, strictly restricted to `<category>/<package>/` + `ai_repair.allowed_extra_paths` (`licenses/`) + the package's own `.github/smoke/<cat>/<pn>.sh` (when `allow_package_smoke_edit = true`, never `_shared/`), gated via `main.py ai-repair-gate` (`auto_triggers`, `repairable_stages`, issue/PR dedup), and must pass independent clean `pkgcheck` and `stage3` build/smoke-test (up to `max_verify_rounds = 2`) before opening a Draft PR.
 
 ---
 

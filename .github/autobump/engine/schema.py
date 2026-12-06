@@ -22,6 +22,24 @@ VALID_RETENTION_TYPES: frozenset[str] = frozenset({"replace", "keep-latest"})
 VALID_RETENTION_GUARDS: frozenset[str] = frozenset({"none", "keep-last-zfs-compatible"})
 VALID_DETECT_TYPES: frozenset[str] = frozenset({"none", "nvchecker", "wechat-head"})
 VALID_TELEGRAM_EVENTS: frozenset[str] = frozenset({"failed", "ai_draft_pr", "zfs_unlocked", "health_alert", "merged"})
+VALID_AI_TRIGGERS: frozenset[str] = frozenset(
+    {"autobump", "autobump-arm64", "python-compat", "weekly-live", "weekly-health", "manual"}
+)
+DEFAULT_AI_TRIGGERS: tuple[str, ...] = (
+    "autobump",
+    "autobump-arm64",
+    "python-compat",
+    "weekly-live",
+    "weekly-health",
+)
+DEFAULT_REPAIRABLE_STAGES: tuple[str, ...] = (
+    "bump",
+    "pkgcheck",
+    "build-test",
+    "arm64-build-test",
+    "weekly-live",
+    "weekly-health",
+)
 VALID_PACKAGE_KEYS: frozenset[str] = frozenset(
     {
         "detect",
@@ -74,6 +92,11 @@ class AIRepairConfig:
     enabled: bool = False
     mode: str = "draft-pr"
     timeout_seconds: int = 7200
+    auto_triggers: tuple[str, ...] = DEFAULT_AI_TRIGGERS
+    repairable_stages: tuple[str, ...] = DEFAULT_REPAIRABLE_STAGES
+    max_verify_rounds: int = 2
+    max_auto_repairs_per_run: int = 3
+    allow_package_smoke_edit: bool = True
     allowed_extra_paths: tuple[str, ...] = ("licenses/",)
     command: str = ""
 
@@ -284,10 +307,26 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
     ai_timeout = int(ai.get("timeout_seconds", AIRepairConfig.timeout_seconds))
     if ai_timeout < 30:
         raise ConfigError(f"ai_repair.timeout_seconds must be >= 30, got {ai_timeout}")
+    ai_triggers = tuple(str(t) for t in ai.get("auto_triggers", DEFAULT_AI_TRIGGERS))
+    unknown_triggers = set(ai_triggers) - VALID_AI_TRIGGERS
+    if unknown_triggers:
+        raise ConfigError(f"ai_repair.auto_triggers contains unknown triggers: {sorted(unknown_triggers)}")
+    ai_stages = tuple(str(s) for s in ai.get("repairable_stages", DEFAULT_REPAIRABLE_STAGES))
+    max_verify_rounds = int(ai.get("max_verify_rounds", AIRepairConfig.max_verify_rounds))
+    if max_verify_rounds < 1 or max_verify_rounds > 5:
+        raise ConfigError(f"ai_repair.max_verify_rounds must be in 1..5, got {max_verify_rounds}")
+    max_auto_repairs = int(ai.get("max_auto_repairs_per_run", AIRepairConfig.max_auto_repairs_per_run))
+    if max_auto_repairs < 1:
+        raise ConfigError(f"ai_repair.max_auto_repairs_per_run must be >= 1, got {max_auto_repairs}")
     ai_repair = AIRepairConfig(
         enabled=bool(ai.get("enabled", False)),
         mode=ai.get("mode", "draft-pr"),
         timeout_seconds=ai_timeout,
+        auto_triggers=ai_triggers,
+        repairable_stages=ai_stages,
+        max_verify_rounds=max_verify_rounds,
+        max_auto_repairs_per_run=max_auto_repairs,
+        allow_package_smoke_edit=bool(ai.get("allow_package_smoke_edit", True)),
         allowed_extra_paths=tuple(ai.get("allowed_extra_paths", ("licenses/",))),
         command=ai.get("command", ""),
     )

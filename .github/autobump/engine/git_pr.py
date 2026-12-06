@@ -173,6 +173,8 @@ def publish_pr(
     stage_paths = list(paths) if paths else [pkg]
     if include_extra_paths:
         stage_paths.extend(cfg.ai_repair.allowed_extra_paths)
+        if cfg.ai_repair.allow_package_smoke_edit and "/" in pkg:
+            stage_paths.append(f".github/smoke/{pkg}.sh")
     existing_paths = _existing_or_tracked_paths(repo_root, stage_paths)
     if not existing_paths:
         return {"status": "no_changes", "pkg": pkg, "branch": branch, "base": base, "pr_num": "", "pr_url": ""}

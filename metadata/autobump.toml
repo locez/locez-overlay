@@ -28,10 +28,20 @@ telegram = true
 telegram_events = ["failed", "ai_draft_pr", "zfs_unlocked", "health_alert"]
 
 [ai_repair]
-# false = manual `/ai-fix` triggers only; set true to also run automatically on bump/compat failures.
+# false = manual `/ai-fix` triggers only; set true to also run automatically on configured CI failures.
 enabled = false
 mode = "draft-pr"
 timeout_seconds = 7200
+# Automatic triggers active when enabled = true (manual /ai-fix always runs regardless)
+auto_triggers = ["autobump", "autobump-arm64", "python-compat", "weekly-live", "weekly-health"]
+# Stages eligible for automatic repair (non-code infra failures such as pr-merge are skipped)
+repairable_stages = ["bump", "pkgcheck", "build-test", "arm64-build-test", "weekly-live", "weekly-health"]
+# Clean verification feedback rounds: feeds clean pkgcheck/stage3 failures back into Merry for Round 2
+max_verify_rounds = 2
+# Cap parallel automatic repairs fanned out from a single weekly-health sweep
+max_auto_repairs_per_run = 3
+# Allow editing only the target package's own .github/smoke/<cat>/<pn>.sh (never _shared/)
+allow_package_smoke_edit = true
 allowed_extra_paths = ["licenses/"]
 # Optional custom command override (leave empty to use the built-in stage3-container Merry runner).
 # Command template receives: {context_file}, {prompt_file}, {pkg}, {repo_root}, {trace_file}

@@ -15,8 +15,10 @@ Never jump straight into compiling a large dependency tree before walking Layers
 
 Walk top-down and stop at the **first layer** that explains the failure:
 
-### Layer 0 — Existing Context & Maintainer Decisions (0s)
-- Read the prompt in order: **Failure Summary** -> **Maintainer Issue Discussion & Hints** -> **Exact CI Build & Reproduction Parameters** -> **Current Ebuild** -> **Logs**.
+### Layer 0 — Existing Context, Verification Feedback & Maintainer Decisions (0s)
+- Read the prompt in order: **Failure Summary** -> **Clean Verification Feedback (Round 2+)** -> **Maintainer Issue Discussion & Hints** -> **Exact CI Build & Reproduction Parameters** -> **Current Ebuild / `metadata.xml` / Smoke Test** -> **Logs**.
+- **Round 2+ fast path**: If `## Clean Verification Feedback` is present, your Round 1 edits are STILL on disk under `/overlay`. Jump straight to fixing the exact clean `pkgcheck` or clean `stage3` error reported (e.g., missing `metadata.xml` `<use>` tag, stale `Manifest` hash, undeclared `BDEPEND`/`RDEPEND` that happened to exist in the hot scene) and re-verify. Do NOT redo Layers 0–3 from scratch.
+- **Architecture awareness**: Check **Target architecture** (`x64` vs `arm64`) and `uname -m`. For `arm64` failures, inspect arch-specific `SRC_URI`, `KEYWORDS`, `arm64? ( ... )` `RDEPEND`s, `patchelf` rules, and Gentoo ARM64 binhost availability.
 - Maintainer comments are authoritative. If a maintainer already identified an external blocker and no newer comment requests a workaround, verify cheaply via Layers 1–3 whether that blocker still holds; if unchanged, **stop early immediately** without running a full build.
 
 ### Layer 1 — Metadata, Fetch & QA Layer (seconds, zero compilation)
@@ -67,6 +69,8 @@ Walk top-down and stop at the **first layer** that explains the failure:
 - Build/install/test plumbing: `DISTUTILS_USE_PEP517`, `DISTUTILS_ARGS`, `mycmakeargs`, `emesonargs`, `src_install` layout/wrappers/symlinks/icons, headless CI test setup (`QT_QPA_PLATFORM=offscreen`, `virtx`, `xdg_environment_reset`), missing `test? ( ... )` `BDEPEND` or `EPYTEST_PLUGINS`, isolating network-only tests when sandboxed.
 - `SRC_URI` and thin `Manifest` (`DIST` entries with `BLAKE2B` + `SHA512` only).
 - Minimal, clean upstream backport patches in `files/` **for fixed-version release ebuilds** (prefer linking an upstream commit/PR for compiler/runtime compatibility fixes).
+- **Package smoke test (`.github/smoke/<cat>/<pn>.sh`)**: When this file is listed in **Allowed writable paths**, you may update it ONLY if upstream legitimately changed a CLI flag, output format, or installed path and the package itself works properly. Never delete or weaken assertions just to hide a broken binary/library.
+- **Weekly `9999` live & `dep-resolve` failures**: For `weekly-live`, adapt the `9999` ebuild to upstream build-system/dependency changes (new CMake/Meson/PEP517 options or deps already in Gentoo), but never carry invasive application source patches in `files/` for `9999`. For `weekly-health` (`dep-resolve`), fix stale/removed/renamed atoms, slot operators, or USE constraints in the overlay ebuild.
 
 ### Outside the Packaging Layer (Stop & Escalate to Maintainer)
 Unless a **newer maintainer comment explicitly instructs an override**, do **NOT**:
