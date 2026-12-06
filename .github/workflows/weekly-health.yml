@@ -291,6 +291,7 @@ jobs:
 
       - name: Upload live FailureContext & build logs on failure
         if: always() && steps.live_fail.outcome == 'success'
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: failure-context-${{ matrix.slug }}-${{ matrix.arch }}
@@ -301,7 +302,7 @@ jobs:
           retention-days: 7
 
       - name: Attempt AI repair for 9999 live regression (Draft PR only)
-        if: steps.live_fail.outcome == 'success'
+        if: "!cancelled() && steps.live_fail.outcome == 'success'"
         uses: ./.github/actions/ai-repair-flow
         with:
           package: ${{ matrix.pkg }}

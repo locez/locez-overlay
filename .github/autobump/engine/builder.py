@@ -384,7 +384,7 @@ def render_container_test_script(
             "/etc/portage/package.env",
         ),
         make_conf_lines=(
-            'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature buildpkg binpkg-multi-instance parallel-fetch parallel-install qa-unresolved-soname-deps"',
+            'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature -parallel-fetch buildpkg binpkg-multi-instance parallel-install qa-unresolved-soname-deps"',
             f"PORTAGE_LOGDIR={shlex.quote(log_dir)}",
         ),
     )
@@ -594,7 +594,7 @@ def render_repair_container_entrypoint(
                 "/etc/portage/package.env",
             ),
             make_conf_lines=(
-                'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature parallel-fetch parallel-install"',
+                'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature -parallel-fetch parallel-install"',
             ),
         )
         lines += _render_concurrency_and_cache_setup(enable_compiler_caches=False)

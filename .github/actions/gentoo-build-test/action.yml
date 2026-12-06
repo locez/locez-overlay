@@ -352,26 +352,6 @@ runs:
         set -e
         echo "failure_image=${FAILURE_IMG_OUT}" >> "$GITHUB_OUTPUT"
 
-        # Sanitize ':' in Portage log filenames so actions/upload-artifact accepts them on all runners
-        if [ -d "$LOG_DIR" ]; then
-          find "$LOG_DIR" -maxdepth 1 -name '*:*' -print0 2>/dev/null | while IFS= read -r -d '' f; do
-            mv -f "$f" "${f//:/_}" 2>/dev/null || true
-          done
-        fi
-
-        # Ensure runner user owns uploaded logs (and ephemeral actions/cache dir; never chown -R 350G local cache)
-        if [ "$(id -u)" -ne 0 ]; then
-          if [ "$CACHE_MODE" = "local" ]; then
-            sudo -n chown -R "$(id -u):$(id -g)" "$LOG_DIR" 2>/dev/null \
-              || docker run --rm -v "${LOG_DIR}:/log-fix" "$IMAGE" chown -R "$(id -u):$(id -g)" /log-fix 2>/dev/null \
-              || true
-          else
-            sudo -n chown -R "$(id -u):$(id -g)" "$CACHE_ROOT" "$LOG_DIR" 2>/dev/null \
-              || docker run --rm -v "${CACHE_ROOT}:/cache-fix" -v "${LOG_DIR}:/log-fix" "$IMAGE" chown -R "$(id -u):$(id -g)" /cache-fix /log-fix 2>/dev/null \
-              || true
-          fi
-        fi
-
         if [ "$CACHE_MODE" = "local" ]; then
           if [ "$NEEDS_TREE_SYNC" = "1" ] && [ -d "${TREE_DIR}/metadata" ]; then
             AFTER_TREE_TS="$(stat -c %Y "${TREE_DIR}/metadata/timestamp.chk" 2>/dev/null || echo 0)"
@@ -449,6 +429,38 @@ runs:
         fi
 
         exit "$DOCKER_EXIT"
+
+    - name: Sanitize Portage log filenames & ownership (even on step timeout)
+      if: always()
+      shell: bash
+      run: |
+        LOG_DIR="${{ inputs.log-dir }}"
+        CACHE_MODE="${{ steps.cache_keys.outputs.cache_mode }}"
+        CACHE_ROOT="${{ steps.cache_keys.outputs.cache_root }}"
+        IMAGE="$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py config-info 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["build"]["stage3_image"])' 2>/dev/null || echo 'docker.io/gentoo/stage3:systemd')"
+
+        if [ "$(id -u)" -ne 0 ]; then
+          if [ "$CACHE_MODE" = "local" ]; then
+            [ -d "$LOG_DIR" ] && {
+              sudo -n chown -R "$(id -u):$(id -g)" "$LOG_DIR" 2>/dev/null \
+                || docker run --rm -v "${LOG_DIR}:/log-fix" "$IMAGE" chown -R "$(id -u):$(id -g)" /log-fix 2>/dev/null \
+                || true
+            }
+          else
+            [ -d "$CACHE_ROOT" ] || [ -d "$LOG_DIR" ] && {
+              sudo -n chown -R "$(id -u):$(id -g)" "$CACHE_ROOT" "$LOG_DIR" 2>/dev/null \
+                || docker run --rm -v "${CACHE_ROOT}:/cache-fix" -v "${LOG_DIR}:/log-fix" "$IMAGE" chown -R "$(id -u):$(id -g)" /cache-fix /log-fix 2>/dev/null \
+                || true
+            }
+          fi
+        fi
+
+        # Sanitize ':' in Portage log filenames so actions/upload-artifact accepts them on all runners
+        if [ -d "$LOG_DIR" ]; then
+          find "$LOG_DIR" -name '*:*' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+            mv -f "$f" "${f//:/_}" 2>/dev/null || true
+          done
+        fi
 
     - name: Save daily Gentoo Portage tree cache
       if: always() && steps.cache_keys.outputs.cache_mode == 'actions' && steps.build.outputs.save_tree == 'true'

@@ -195,6 +195,7 @@ class TestBuilderScripts(unittest.TestCase):
                 self.assertIn("--read-timeout=30", script)
                 self.assertIn("emerge-webrsync -q || { sleep 5; emerge-webrsync -q; }", script)
                 self.assertIn("emerge-fetch.log", script)
+                self.assertIn("-parallel-fetch", script)
                 self.assertIn("parallel-install", script)
                 self.assertIn("-merge-sync", script)
                 self.assertNotIn("--binpkg-respect-use", script)
