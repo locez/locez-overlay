@@ -5,14 +5,14 @@ EAPI=8
 
 ETYPE="sources"
 K_WANT_GENPATCHES="base extras"
-K_GENPATCHES_VER="9"
+K_GENPATCHES_VER="10"
 K_SECURITY_UNSUPPORTED="1"
 
 inherit check-reqs kernel-2
 detect_version
 detect_arch
 
-CACHYOS_RELEASE="2"
+CACHYOS_RELEASE="1"
 CACHYOS_SERIES="${KV_MAJOR}.${KV_MINOR}"
 CACHYOS_SRC="cachyos-${PV}-${CACHYOS_RELEASE}"
 CACHYOS_PATCH_URI="https://raw.githubusercontent.com/CachyOS/kernel-patches/master/${CACHYOS_SERIES}"
@@ -91,6 +91,10 @@ apply_cachyos_patches() {
 	if use bore; then
 		cachyos_patches+=( "${DISTDIR}/${P}-0001-bore-cachy.patch" )
 	elif use prjc; then
+		# Linux 7.3.8 moved the fair-parameter comparison out of
+		# __sched_setscheduler() into fair_params_changed(), so restore
+		# the preimage CachyOS' scheduler patch expects.
+		eapply "${FILESDIR}/${PN}-7.3.8-prjc-fair-params-adapt.patch"
 		cachyos_patches+=( "${DISTDIR}/${P}-0001-prjc-cachy.patch" )
 	fi
 

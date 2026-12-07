@@ -1,0 +1,48 @@
+Adapt CachyOS' Project C scheduler patch to the Linux 7.3.8 scheduler API.
+
+Linux 7.3.8 refactored the inline fair-parameter comparison in
+__sched_setscheduler() into a new fair_params_changed() helper, so CachyOS'
+0001-prjc-cachy.patch no longer matches its kernel/sched/syscalls.c preimage
+(1 out of 43 hunks rejected). Re-open the comparison inline -- the form the
+upstream patch expects -- and hide the now-unreferenced helper behind
+!CONFIG_SCHED_ALT. Its body dereferences fair_sched_class and p->se, which the
+alternative (BMQ/PRJC) scheduler removes from task_struct, so the definition
+must not be compiled when CONFIG_SCHED_ALT=y; __maybe_unused additionally
+keeps the !CONFIG_SCHED_ALT build free of -Wunused-function.
+
+Upstream-Status: Pending [CachyOS kernel-patches not refreshed for Linux 7.3.8]
+https://github.com/CachyOS/kernel-patches/blob/master/7.3/sched/0001-prjc-cachy.patch
+Drop once CachyOS rebases 0001-prjc-cachy.patch onto Linux 7.3.8.
+
+diff --git a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
+--- a/kernel/sched/syscalls.c
++++ b/kernel/sched/syscalls.c
+@@ -490,7 +490,8 @@
+ 	return 0;
+ }
+ 
+-static bool fair_params_changed(struct task_struct *p,
++#ifndef CONFIG_SCHED_ALT
++static bool __maybe_unused fair_params_changed(struct task_struct *p,
+ 				const struct sched_attr *attr)
+ {
+ 	if (attr->sched_nice != task_nice(p))
+@@ -521,6 +522,7 @@
+ 
+ 	return false;
+ }
++#endif /* !CONFIG_SCHED_ALT */
+ 
+ int __sched_setscheduler(struct task_struct *p,
+ 			 const struct sched_attr *attr,
+@@ -620,7 +622,9 @@
+ 	 * but store a possible modification of reset_on_fork.
+ 	 */
+ 	if (unlikely(policy == p->policy)) {
+-		if (fair_policy(policy) && fair_params_changed(p, attr))
++		if (fair_policy(policy) &&
++		    (attr->sched_nice != task_nice(p) ||
++		     (attr->sched_runtime != p->se.slice)))
+ 			goto change;
+ 		if (rt_policy(policy) && attr->sched_priority != p->rt_priority)
+ 			goto change;
