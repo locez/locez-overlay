@@ -1193,6 +1193,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             self.assertFalse(pub_b["strict_failed"])
             self.assertEqual(pub_b["pr_num"], "99")
             self.assertTrue(pr_calls[0]["draft"])
+            self.assertIn("Closes #63", pr_calls[0]["pr_body"])
             self.assertIn("Round 2 fix", pr_calls[0]["pr_body"])
             self.assertEqual(notified, ["ai_draft_pr"])
             self.assertIn("https://example/pull/99", comments[0])

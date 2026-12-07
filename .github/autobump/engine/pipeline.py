@@ -305,6 +305,8 @@ def publish_repair_result(
 
     if verified:
         full_pr_body = pr_body.rstrip() + f"\n\n- Verified on runner arch: `{arch_lc}` (rounds used: `{rounds}`)\n"
+        if not is_pr and issue_number and f"Closes #{issue_number}" not in full_pr_body:
+            full_pr_body += f"\nCloses #{issue_number}\n"
         if pr_report:
             full_pr_body += f"\n---\n\n{pr_report}\n"
         if not is_pr:
