@@ -13,6 +13,8 @@ base_branch = "master"
 maintainer = "locez"
 
 [build]
+# Pre-baked multi-arch GHCR CI base image (auto-falls back to stage3_image if unavailable)
+ci_base_image = "ghcr.io/locez/locez-overlay-ci-base:latest"
 # Gentoo systemd container image + desktop/systemd profile + official binhost for fast dependency installs
 stage3_image = "docker.io/gentoo/stage3:systemd"
 profile = "default/linux/amd64/23.0/desktop/systemd"

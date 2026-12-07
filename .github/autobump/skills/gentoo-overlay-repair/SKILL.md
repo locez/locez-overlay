@@ -89,17 +89,34 @@ Unless a **newer maintainer comment explicitly instructs an override**, do **NOT
 
 ## 3. Execution & Iteration Discipline
 
-- **Inspect before compiling**: Use `grep` on `/var/db/repos/gentoo/` and `/overlay/`, `emerge --pretend`, and `ebuild ... unpack` to answer questions in seconds instead of waiting on full builds.
-- **Iterate fast once deps are installed**: Test ebuild/patch edits with `ebuild /overlay/<cat>/<pn>/<pf>.ebuild clean unpack prepare configure compile test`; only run full `emerge` + smoke test for final verification.
+- **Inspect before compiling**: Use `grep` on `/var/db/repos/gentoo/` and `/overlay/`, `emerge --pretend`, `ci-tool pkgcheck`, and `ebuild ... unpack` to answer questions in seconds instead of waiting on full builds.
+- **Check `/var/cache/distfiles` and `Log: patch_rejects` first**: Failed `stage3` builds preserve already-downloaded distfiles in `/var/cache/distfiles` and capture exact `*.rej` hunks + target source context in `patch_rejects` (plus the unpacked source tree under `/var/tmp/portage/` in hot scenes) — do NOT re-download tarballs already present on disk!
+- **Iterate fast, then verify isomorphically**: Test edits with `ebuild /overlay/<cat>/<pn>/<pf>.ebuild clean unpack prepare configure compile test`; once clean, run `ci-tool pkgcheck && ci-tool verify` (dynamically renders & runs the exact CI build matrix including all `use_sets`, `check_kconfig`, `EPYTHON`, and smoke test).
+- **Never waste time restoring ephemeral container state**: Everything outside the writable `/overlay` bind-mounts disappears on container exit — do NOT re-emerge an earlier USE set just to leave the container in a specific state.
 - **Avoid `sleep` polling loops**: Run `emerge` / `ebuild` directly in the foreground with a generous command timeout instead of backgrounding and calling `sleep` repeatedly.
-- **Exact smoke test invocation**: When `PYTHON_TARGET` is set, run `EPYTHON=python3.XX bash /overlay/.github/smoke/<cat>/<pn>.sh`.
 - **Clean workspace hygiene**: Unquoted `EAPI=8`, valid GLEP 76 copyright header, zero stray non-Portage files inside `<cat>/<pn>/`, never run `git commit` or `git push`.
+- **Domain reference guides** (load only when relevant):
+  - `references/kernel-patches.md` — `sys-kernel/*` patch drift, ZFS retention guard, `check_kconfig`, and single-`.o` compile-checking modified C files.
+  - `references/common-patterns.md` — Python `PYTHON_COMPAT`/headless Qt, Go/Rust/Zig offline `*-deps.tar.xz`, and prebuilt binary (`*-bin`/ARM64) checklists.
 
 ---
 
-## 4. Final Report Format (Posted Directly to the GitHub Issue)
+## 4. Structured Verdict (`ci-tool verdict`) & Final Report
 
-Your final message after all tool calls is posted directly back to the GitHub Issue so the maintainer can decide next steps. Keep it concise, evidence-based, and structured:
-- **Outcome**: `Patched` / `No changes (external blocker)` / `No changes (missing dependency package)` / `No changes (upstream defect)` / `No changes (already passes)`
-- **Layer & Root Cause**: Which layer (L1–L4) failed, exact evidence (package versions, `emerge --pretend` / traceback / upstream build file finding).
-- **Action / Maintainer Options**: Summary of changes & verification commands (if patched), OR concrete options for the maintainer (e.g. wait for upstream, fix `<other/pkg>`, add missing package, close issue, or reply `/ai-fix <explicit instruction>` to override).
+Before exiting, ALWAYS record a validated structured verdict via `ci-tool verdict` (writes `/repair-verdict.json`, used verbatim in Draft PR bodies, Issue comments, and Round 2 handoff without truncation):
+
+```bash
+ci-tool verdict \
+  --outcome patched \
+  --layer L3 \
+  --confidence high \
+  --root-cause "One-paragraph evidence-backed root cause." \
+  --change "path/to/file: concise description" \
+  --verify "ci-tool pkgcheck -> exit 0" \
+  --verify "ci-tool verify -> exit 0" \
+  --risk "Optional review focus, e.g. local files/ patch to drop once upstream updates"
+```
+
+Valid `--outcome` values: `patched`, `external_blocker`, `upstream_bug`, `missing_dep`, `already_passes`, `infra_error`.
+
+Also print a brief human-readable summary as your final assistant message (posted as fallback if `ci-tool verdict` was not run).

@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
+import sys
 import tomllib
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .builder import render_container_test_script, render_health_check_script, resolve_target_atom
+from .builder import (
+    render_container_test_script,
+    render_health_check_script,
+    render_pkgcheck_script,
+    resolve_target_atom,
+)
 from .cache import CachePrunePolicy, prune_local_cache
 from .common import detect_ebuild_arches, get_local_version
 from .context import (
@@ -23,9 +31,12 @@ from .deps import DepsOptions, build_deps_for_package, resolve_packages_deps
 from .detect import detect_updates
 from .git_pr import merge_pr, publish_pr
 from .notify import close_github_failure_issue, extract_log_excerpt, notify_event, parse_issue_meta
+from .pipeline import publish_repair_result, run_repair_pipeline
 from .plugins import bump_package
 from .python_compat import apply_python_compat_sync, scan_python_compat_updates
-from .repair import enrich_context_with_verification_feedback, evaluate_repair_gate, run_ai_repair
+from .repair import evaluate_repair_gate, run_ai_repair
+from .repair_diag import VERDICT_CONTAINER_PATH, _VALID_VERDICT_OUTCOMES
+from .sandbox import GentooSandbox, resolve_cache_layout
 from .schema import AutomationConfig, load_config
 
 
@@ -113,6 +124,7 @@ def _cmd_render_build_script(cfg: AutomationConfig, args: argparse.Namespace) ->
         overlay_mount=args.overlay_mount,
         log_dir=args.log_dir,
         python_target=args.python_target,
+        verify_only=args.verify_only,
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,6 +132,170 @@ def _cmd_render_build_script(cfg: AutomationConfig, args: argparse.Namespace) ->
     out_path.chmod(0o755)
     _emit({"pkg": args.pkg, "atom": atom, "mode": spec.build.mode, "script": str(out_path)})
     return 0
+
+
+def _cmd_ci_cache_keys(_cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    layout = resolve_cache_layout(
+        os.environ,
+        tree_dir=Path(args.tree_dir) if args.tree_dir else None,
+        binpkg_dir=Path(args.binpkg_dir) if args.binpkg_dir else None,
+    )
+    keys = layout.to_cache_keys(
+        pkg=args.pkg,
+        python_target=args.python_target,
+        run_id=os.environ.get("GITHUB_RUN_ID", ""),
+        run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+    )
+    _emit(keys, args.result_file)
+    return 0
+
+
+def _cmd_ci_build(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    layout = resolve_cache_layout(
+        os.environ,
+        tree_dir=Path(args.tree_dir) if args.tree_dir else None,
+        binpkg_dir=Path(args.binpkg_dir) if args.binpkg_dir else None,
+    )
+    sandbox = GentooSandbox(cfg, layout)
+    res = sandbox.run_build_test(
+        mode=args.mode,
+        pkg=args.pkg,
+        live=args.live,
+        python_target=args.python_target,
+        log_dir=Path(args.log_dir),
+        distdir=Path(args.distdir) if args.distdir else None,
+        save_failure_image=args.save_failure_image,
+        timeout_seconds=int(args.timeout_minutes) * 60,
+        tree_cache_hit=args.tree_cache_hit,
+    )
+    _emit(res.to_dict(), args.result_file)
+    return res.returncode
+
+
+def _cmd_ci_repair_run(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    layout = resolve_cache_layout(
+        os.environ,
+        tree_dir=Path(args.tree_dir) if args.tree_dir else None,
+        binpkg_dir=Path(args.binpkg_dir) if args.binpkg_dir else None,
+    )
+    sandbox = GentooSandbox(cfg, layout)
+    step_summary = Path(os.environ["GITHUB_STEP_SUMMARY"]) if os.environ.get("GITHUB_STEP_SUMMARY") else None
+    res = run_repair_pipeline(
+        cfg,
+        pkg=args.pkg,
+        context_file=Path(args.context),
+        log_dir=Path(args.log_dir),
+        sandbox=sandbox,
+        use_merry_container=args.use_merry_container,
+        max_verify_rounds=args.max_verify_rounds,
+        failure_image=args.failure_image,
+        live=args.live,
+        python_target=args.python_target,
+        distdir=Path(args.distdir) if args.distdir else None,
+        command_override=args.command,
+        merry_version=args.merry_version,
+        run_id=os.environ.get("GITHUB_RUN_ID", "local"),
+        run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
+        step_summary_path=step_summary,
+    )
+    _emit(res, args.result_file)
+    return 0
+
+
+def _cmd_ci_repair_publish(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    gate_data = json.loads(Path(args.gate_file).read_text(encoding="utf-8")) if args.gate_file and Path(args.gate_file).is_file() else {}
+    pipe_data = json.loads(Path(args.pipeline_file).read_text(encoding="utf-8")) if args.pipeline_file and Path(args.pipeline_file).is_file() else None
+    pr_body = args.pr_body
+    if args.pr_body_file and Path(args.pr_body_file).is_file():
+        pr_body = Path(args.pr_body_file).read_text(encoding="utf-8", errors="replace")
+    elif not pr_body and os.environ.get("PR_BODY"):
+        pr_body = os.environ["PR_BODY"]
+
+    res = publish_repair_result(
+        cfg,
+        pkg=args.pkg,
+        gate_result=gate_data,
+        pipeline_result=pipe_data,
+        branch=args.branch,
+        commit_message=args.commit_message,
+        pr_title=args.pr_title,
+        pr_body=pr_body,
+        notify_title=args.notify_title,
+        run_url=args.run_url,
+        python_target=args.python_target,
+        live=args.live,
+        issue_number=args.issue_number,
+        is_pr=args.is_pr,
+        strict=args.strict,
+        runner_arch=os.environ.get("RUNNER_ARCH", ""),
+    )
+    _emit(res, args.result_file)
+    return 1 if res.get("strict_failed") else 0
+
+
+def _cmd_ci_tool(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    action = args.tool_action
+    if action == "pkgcheck":
+        if shutil.which("pkgcheck"):
+            proc = subprocess.run(
+                ["pkgcheck", "scan", "--color", "n", "--exit", "error", args.pkg],
+                cwd=str(cfg.repo_root),
+                check=False,
+            )
+            return proc.returncode
+        # Cold stage3 fallback (prebaked=False): bootstrap repos.conf + install pkgcheck via binhost
+        script = render_pkgcheck_script(cfg, args.pkg, overlay_mount=str(cfg.repo_root))
+        out = Path("/tmp/ci-pkgcheck-resolved.sh")
+        out.write_text(script, encoding="utf-8")
+        out.chmod(0o755)
+        proc = subprocess.run(["bash", str(out)], check=False)
+        return proc.returncode
+
+    if action == "verify":
+        spec = cfg.get_package(args.pkg)
+        atom = resolve_target_atom(cfg, args.pkg, live=args.live)
+        script = render_container_test_script(
+            cfg,
+            spec,
+            atom=atom,
+            overlay_mount=str(cfg.repo_root),
+            log_dir="/tmp/ci-verify-logs",
+            python_target=args.python_target,
+            verify_only=True,
+        )
+        out = Path("/tmp/ci-verify-resolved.sh")
+        out.write_text(script, encoding="utf-8")
+        out.chmod(0o755)
+        proc = subprocess.run(["bash", str(out)], check=False)
+        return proc.returncode
+
+    if action == "verdict":
+        outcome = args.outcome.strip().lower()
+        if outcome not in _VALID_VERDICT_OUTCOMES:
+            print(f"Invalid --outcome '{outcome}'; expected one of {sorted(_VALID_VERDICT_OUTCOMES)}", file=sys.stderr)
+            return 2
+        payload: dict[str, Any] = {"outcome": outcome}
+        if args.layer:
+            payload["layer"] = args.layer.strip()
+        if args.confidence:
+            payload["confidence"] = args.confidence.strip()
+        if args.root_cause:
+            payload["root_cause"] = args.root_cause.strip()
+        if args.change:
+            payload["changes"] = [c.strip() for c in args.change if c.strip()]
+        if args.verify:
+            payload["verification"] = [v.strip() for v in args.verify if v.strip()]
+        if args.risk:
+            payload["risks"] = [r.strip() for r in args.risk if r.strip()]
+        if args.option:
+            payload["maintainer_options"] = [o.strip() for o in args.option if o.strip()]
+        out_path = Path(args.out or VERDICT_CONTAINER_PATH)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"Wrote validated verdict to {out_path}")
+        return 0
+
+    return 2
 
 
 def _cmd_render_health_script(cfg: AutomationConfig, args: argparse.Namespace) -> int:
@@ -387,27 +563,20 @@ def _cmd_ai_repair_gate(cfg: AutomationConfig, args: argparse.Namespace) -> int:
         force=args.force,
         notify_action=args.notify_action,
         existing_pr_branch=args.existing_pr_branch,
+        context_file=Path(args.context_file) if args.context_file else None,
     )
     _emit(res, args.result_file)
     return 0
 
 
-def _cmd_enrich_context(cfg: AutomationConfig, args: argparse.Namespace) -> int:
-    ctx = enrich_context_with_verification_feedback(
-        Path(args.context),
-        repo_root=cfg.repo_root,
-        round_num=args.round,
-        pkgcheck_outcome=args.pkgcheck_outcome,
-        stage3_outcome=args.stage3_outcome,
-        pkgcheck_log=Path(args.pkgcheck_log) if args.pkgcheck_log else None,
-        build_log=Path(args.build_log) if args.build_log else None,
-        console_log=Path(args.console_log) if args.console_log else None,
-    )
-    _emit({"pkg": ctx.pkg, "repair_round": ctx.repair_round, "context": args.context})
-    return 0
-
-
 def _cmd_ai_repair(cfg: AutomationConfig, args: argparse.Namespace) -> int:
+    layout = resolve_cache_layout(
+        os.environ,
+        tree_dir=Path(args.tree_dir) if args.tree_dir else None,
+        binpkg_dir=Path(args.binpkg_dir) if args.binpkg_dir else None,
+        create_dirs=False,
+    )
+    sandbox = GentooSandbox(cfg, layout)
     res = run_ai_repair(
         cfg,
         Path(args.context),
@@ -416,9 +585,10 @@ def _cmd_ai_repair(cfg: AutomationConfig, args: argparse.Namespace) -> int:
         container_image=args.container_image,
         hot_scene=args.hot_scene,
         merry_bin=Path(args.merry_bin) if args.merry_bin else None,
-        tree_dir=Path(args.tree_dir) if args.tree_dir else None,
-        binpkg_dir=Path(args.binpkg_dir) if args.binpkg_dir else None,
+        sandbox=sandbox,
         distdir=Path(args.distdir) if args.distdir else None,
+        save_image=args.save_image,
+        patch_out=Path(args.patch_out) if args.patch_out else None,
         trace_file=Path(args.trace_out) if args.trace_out else None,
         timeout_seconds=args.timeout_seconds,
     )
@@ -528,8 +698,87 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--overlay-mount", default="/overlay")
     p.add_argument("--log-dir", default="/build-logs")
     p.add_argument("--python-target", default="", help="Extra PYTHON_TARGETS impl to test (e.g. python3_15)")
+    p.add_argument("--verify-only", action="store_true", help="Skip Portage bootstrap/buildpkg (for inside repair container)")
     p.add_argument("--out", required=True, help="Output path for generated bash script")
     p.set_defaults(func=_cmd_render_build_script)
+
+    p = sub.add_parser("ci-cache-keys", help="Resolve Gentoo CI cache mode, directories, and actions/cache keys")
+    p.add_argument("--pkg", default="")
+    p.add_argument("--python-target", default="")
+    p.add_argument("--tree-dir", default="")
+    p.add_argument("--binpkg-dir", default="")
+    p.add_argument("--result-file", default="")
+    p.set_defaults(func=_cmd_ci_cache_keys)
+
+    p = sub.add_parser("ci-build", help="Run Gentoo build-test or health-check inside unified GentooSandbox")
+    p.add_argument("--mode", choices=["build-test", "health-check"], default="build-test")
+    p.add_argument("--pkg", default="")
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--python-target", default="")
+    p.add_argument("--log-dir", default="/tmp/build-logs")
+    p.add_argument("--tree-dir", default="")
+    p.add_argument("--binpkg-dir", default="")
+    p.add_argument("--distdir", default="")
+    p.add_argument("--save-failure-image", default="")
+    p.add_argument("--timeout-minutes", type=int, default=60)
+    p.add_argument("--tree-cache-hit", action="store_true")
+    p.add_argument("--result-file", default="")
+    p.set_defaults(func=_cmd_ci_build)
+
+    p = sub.add_parser("ci-repair-run", help="Run full closed-loop AI repair + clean verification pipeline (zero GH_TOKEN)")
+    p.add_argument("--pkg", required=True)
+    p.add_argument("--context", required=True)
+    p.add_argument("--log-dir", required=True)
+    p.add_argument("--use-merry-container", action="store_true")
+    p.add_argument("--max-verify-rounds", type=int, default=None)
+    p.add_argument("--failure-image", default="")
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--python-target", default="")
+    p.add_argument("--tree-dir", default="")
+    p.add_argument("--binpkg-dir", default="")
+    p.add_argument("--distdir", default="")
+    p.add_argument("--command", default="")
+    p.add_argument("--merry-version", default="")
+    p.add_argument("--result-file", required=True)
+    p.set_defaults(func=_cmd_ci_repair_run)
+
+    p = sub.add_parser("ci-repair-publish", help="Publish verified Draft PR or post Issue diagnosis (GH_TOKEN/Telegram only)")
+    p.add_argument("--pkg", required=True)
+    p.add_argument("--gate-file", required=True)
+    p.add_argument("--pipeline-file", default="")
+    p.add_argument("--branch", required=True)
+    p.add_argument("--commit-message", required=True)
+    p.add_argument("--pr-title", required=True)
+    p.add_argument("--pr-body", default="")
+    p.add_argument("--pr-body-file", default="")
+    p.add_argument("--notify-title", required=True)
+    p.add_argument("--run-url", required=True)
+    p.add_argument("--python-target", default="")
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--issue-number", default="")
+    p.add_argument("--is-pr", action="store_true")
+    p.add_argument("--strict", action="store_true")
+    p.add_argument("--result-file", default="")
+    p.set_defaults(func=_cmd_ci_repair_publish)
+
+    p = sub.add_parser("ci-tool", help="Container-side strong-contract verification & verdict CLI (/usr/local/bin/ci-tool)")
+    p.add_argument("--pkg", required=True)
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--python-target", default="")
+    tool_sub = p.add_subparsers(dest="tool_action", required=True)
+    tool_sub.add_parser("pkgcheck", help="Run pkgcheck scan --color n --exit error <pkg>")
+    tool_sub.add_parser("verify", help="Run isomorphic CI build/kconfig/smoke verification inside repair container")
+    vp = tool_sub.add_parser("verdict", help="Validate and write structured /repair-verdict.json")
+    vp.add_argument("--outcome", required=True)
+    vp.add_argument("--layer", default="")
+    vp.add_argument("--confidence", default="high")
+    vp.add_argument("--root-cause", default="")
+    vp.add_argument("--change", action="append", default=[])
+    vp.add_argument("--verify", action="append", default=[])
+    vp.add_argument("--risk", action="append", default=[])
+    vp.add_argument("--option", action="append", default=[])
+    vp.add_argument("--out", default=VERDICT_CONTAINER_PATH)
+    p.set_defaults(func=_cmd_ci_tool)
 
     p = sub.add_parser("render-health-script", help="Render single-container full-overlay dep-resolve & URL health probe script")
     p.add_argument("--overlay-mount", default="/overlay")
@@ -614,18 +863,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true")
     p.add_argument("--notify-action", default="")
     p.add_argument("--existing-pr-branch", default="")
+    p.add_argument("--context-file", default="")
     p.add_argument("--result-file", default="")
     p.set_defaults(func=_cmd_ai_repair_gate)
-
-    p = sub.add_parser("enrich-context", help="Append clean-verification failure logs to FailureContext for next repair round")
-    p.add_argument("--context", required=True)
-    p.add_argument("--round", type=int, required=True)
-    p.add_argument("--pkgcheck-outcome", default="skipped")
-    p.add_argument("--stage3-outcome", default="skipped")
-    p.add_argument("--pkgcheck-log", default="")
-    p.add_argument("--build-log", default="")
-    p.add_argument("--console-log", default="")
-    p.set_defaults(func=_cmd_enrich_context)
 
     p = sub.add_parser("ai-repair", help="Run pluggable or containerized Merry AI repair with file-scope & credential guardrails")
     p.add_argument("--context", required=True, help="Path to FailureContext JSON")
@@ -637,6 +877,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tree-dir", default="", help="Optional cached Gentoo Portage tree directory")
     p.add_argument("--binpkg-dir", default="", help="Optional cached CI binpkg directory")
     p.add_argument("--distdir", default="", help="Optional pre-fetched distfiles directory")
+    p.add_argument("--save-image", default="", help="Optional local Docker image tag to commit on exit for warm Round 2 reuse")
+    p.add_argument("--patch-out", default="", help="Optional output path for unified candidate patch artifact")
     p.add_argument("--trace-out", default="", help="Output path for JSONL trajectory log")
     p.add_argument("--timeout-seconds", type=int, default=None, help="Override ai_repair.timeout_seconds")
     p.add_argument("--result-file")

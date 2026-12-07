@@ -14,22 +14,31 @@ The system follows a strict layered design — **thin GitHub Actions workflows**
 metadata/autobump.toml + .github/smoke/<cat>/<pn>.sh   (Declarative SSOT)
         │
         ▼
+.github/docker/                                          (Zero-secret multi-arch GHCR CI base image)
+  ├── Dockerfile.ci-base Pre-baked Gentoo stage3 (desktop/systemd, pkgcheck, git, ccache, sccache, merry)
+  ├── .dockerignore      Blocks all build context files from entering image layers
+  └── audit-ci-base.sh   Pre-push secret-leak & tool-hygiene verifier
+        │
+        ▼
 .github/autobump/engine/                                (Core Python engine & plugins)
   ├── schema.py          Strong config validation & runtime nvchecker.toml generation
   ├── detect.py          Update discovery, plugin custom detectors, guard alerts, failure throttling
   ├── plugins/           Bump strategies (pypi, github-release, go/rust/zig-vendor, kernels, apps…)
   ├── deps/              Deterministic Go/Rust/Zig offline ${P}-deps.tar.xz builder & uploader
-  ├── builder.py         Gentoo stage3 container script renderer (build-test & overlay health-check)
+  ├── builder.py         Gentoo stage3 container script renderer (build-test, pkgcheck, health-check)
+  ├── sandbox.py         Unified Docker/Gentoo container runtime, cache resolver, timeout & ownership
   ├── cache.py           Persistent local CI cache eviction & disk-budget pruning (`prune-cache`)
   ├── git_pr.py          Canonical branch / PR / rebase-retry auto-merge / issue-close helper
   ├── notify.py          Deduped GitHub Issue (with structured metadata) & Telegram notifications
   ├── python_compat.py   Gentoo profiles/desc/python_targets.desc sync
-  └── repair.py          Pluggable AI repair runner with strict file-scope guardrails
+  ├── repair_diag.py     Pre-flight triage, infra-error classification, verdict markdown, patch export, telemetry
+  ├── repair.py          Containerized Merry runner with read-only secret files, `ci-tool` & scope guardrails
+  └── pipeline.py        Full-Python closed-loop AI repair orchestrator (strictly split run vs publish phases)
         │
         ▼
-.github/actions/                                        (Shared execution primitives)
-  ├── gentoo-build-test/ Gentoo stage3 runner + X64 local `/work` caches (or ephemeral `actions/cache` on ARM64/GitHub-hosted)
-  └── ai-repair-flow/    Guarded AI repair → pkgcheck → stage3 → Draft PR (never auto-merges)
+.github/actions/                                        (Thin GitHub Actions wrappers)
+  ├── gentoo-build-test/ Thin `actions/cache` wrapper delegating to `main.py ci-build` (`GentooSandbox`)
+  └── ai-repair-flow/    Process-isolated wrapper delegating to `ci-repair-run` (AI secrets) & `ci-repair-publish` (GH/TG secrets)
         │
         ▼
 .github/workflows/                                      (Thin event triggers & runner routing)
@@ -41,13 +50,14 @@ metadata/autobump.toml + .github/smoke/<cat>/<pn>.sh   (Declarative SSOT)
 
 | Workflow | Trigger / Schedule (UTC) | Runner Routing | What It Does |
 | :--- | :--- | :--- | :--- |
+| [`ci-base-image.yml`](../workflows/ci-base-image.yml) | Daily `02:00` + `push` (`.github/docker/**`) + `workflow_dispatch` (never `pull_request`) | Ephemeral `ubuntu-latest` + `ubuntu-24.04-arm` | Builds, security-audits, and publishes the zero-secret multi-arch `ghcr.io/<repo>-ci-base:latest` runtime |
 | [`autobump.yml`](../workflows/autobump.yml) + [`_autobump-package.yml`](../workflows/_autobump-package.yml) | Daily `02:00` + `workflow_dispatch` | `self-hosted` X64 → (if needed) `self-hosted` ARM64 | Detects outdated packages and fans out each package into an independent X64 → ARM64 → auto-merge pipeline |
 | [`python-compat.yml`](../workflows/python-compat.yml) | Weekly Mon `03:00` + `workflow_dispatch` | `self-hosted` X64 | Syncs `PYTHON_COMPAT` with official Gentoo `python_targets.desc`, builds/tests against the newest target, and auto-merges |
 | [`weekly-health.yml`](../workflows/weekly-health.yml) | Weekly Mon `04:00` + `workflow_dispatch` | `self-hosted` X64 (`9999` routed by arch) | Runs a full-overlay `emerge --pretend` sweep + signer/upstream URL health probes, and builds all `weekly_live_test = true` `9999` live ebuilds |
 | [`pkgcheck.yml`](../workflows/pkgcheck.yml) | `push` / `pull_request` + Weekly Mon `00:00` | Trusted: `self-hosted` X64; Fork PR: `ubuntu-latest` | Runs engine unit tests, Cloudflare Worker tests, YAML syntax check, and `pkgcheck` (offline on push/PR, `--net` on weekly schedule) |
 | [`build-test.yml`](../workflows/build-test.yml) | `push` / `pull_request` (skips `*.md` and `github-actions[bot]`) + `workflow_dispatch` / `workflow_call` | Trusted: `self-hosted` X64/ARM64; Fork PR: `ubuntu-latest` / `ubuntu-24.04-arm` | Resolves changed packages (including `autobump.toml` edits and `.github/smoke/_shared/*` dependents) and runs `pkgcheck` + `gentoo-build-test` |
 | [`build-deps.yml`](../workflows/build-deps.yml) | Maintainer PR comment `/build-deps` + `workflow_dispatch` | Always ephemeral `ubuntu-latest` | Resolves `__DEPS_TARBALL_URI__` placeholders in PR ebuilds, builds/reuses `${P}-deps.tar.xz` in `distfiles_repo`, verifies via `pkgcheck` + `stage3`, and pushes back to the PR branch |
-| [`ai-repair.yml`](../workflows/ai-repair.yml) | Maintainer Issue comment `/ai-fix` + `workflow_dispatch` | `self-hosted` X64 | Reads structured `<!-- autobump-meta -->` from the failure issue and invokes `ai-repair-flow` to open a verified Draft PR |
+| [`ai-repair.yml`](../workflows/ai-repair.yml) | Maintainer Issue/PR comment `/ai-fix [--arch x64\|arm64]` + `workflow_dispatch` | `self-hosted` X64 or ARM64 (+ `cross-arch-verify`) | Parses structured `<!-- autobump-meta -->`, runs `ai-repair-flow` on the target arch, opens/updates a verified Draft PR, and verifies the complementary arch automatically |
 
 ---
 

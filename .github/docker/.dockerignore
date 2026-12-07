@@ -1,0 +1,3 @@
+# Defense-in-depth: ignore EVERY file in the build context so Dockerfile.ci-base
+# can never accidentally COPY host/repo files into the public GHCR base image.
+*

@@ -44,7 +44,8 @@ def describe_build_params(
         return {}
     atom = resolve_target_atom(cfg, pkg, live=live)
     mode = spec.build.mode
-    use_list = list(spec.build.effective_use_sets()[0])
+    use_sets = [list(s) for s in spec.build.effective_use_sets()]
+    use_list = list(use_sets[0])
     if mode == "emerge-full" and spec.build.test and "test" not in use_list:
         use_list.append("test")
     if python_target and f"python_targets_{python_target}" not in use_list:
@@ -63,7 +64,9 @@ def describe_build_params(
         "atom": atom,
         "build_mode": mode,
         "use": use_list,
+        "use_sets": use_sets,
         "test": bool(mode == "emerge-full" and spec.build.test),
+        "check_kconfig": bool(spec.build.check_kconfig),
         "live": bool(live or atom.endswith("-9999")),
         "python_target": python_target,
         "extra_pkgs": list(spec.build.extra_pkgs),
@@ -188,7 +191,9 @@ def _render_portage_bootstrap(
         profile_lines = [
             f"PROFILE={shlex.quote(cfg.build.profile)}",
             'PROFILE="${PROFILE/\\/amd64\\///${GENTOO_ARCH}/}"',
-            'eselect profile set "${PROFILE}"',
+            'if [[ "$(readlink -f /etc/portage/make.profile 2>/dev/null || true)" != *"/profiles/${PROFILE}" ]]; then',
+            '  eselect profile set "${PROFILE}"',
+            "fi",
         ]
 
     base_dirs = (
@@ -214,6 +219,14 @@ def _render_portage_bootstrap(
         "  emerge-webrsync -q || { sleep 5; emerge-webrsync -q; }",
         "fi",
         *profile_lines,
+        "cat > /etc/portage/repos.conf/00-gentoo.conf <<'GENTOO'",
+        "[DEFAULT]",
+        "main-repo = gentoo",
+        "",
+        "[gentoo]",
+        "location = /var/db/repos/gentoo",
+        "auto-sync = no",
+        "GENTOO",
         f"cat > /etc/portage/repos.conf/{repo_name}.conf <<'REPO'",
         f"[{repo_name}]",
         f"location = {overlay_mount}",
@@ -358,8 +371,9 @@ def render_container_test_script(
     overlay_mount: str = "/overlay",
     log_dir: str = "/build-logs",
     python_target: str = "",
+    verify_only: bool = False,
 ) -> str:
-    """Generate a self-contained bash script to run inside gentoo/stage3."""
+    """Generate a self-contained bash script to run inside Gentoo stage3 (or verify_only inside repair)."""
     mode = spec.build.mode
     pkg = spec.pkg
     use_sets = spec.build.effective_use_sets()
@@ -368,44 +382,86 @@ def render_container_test_script(
     # passing it explicitly causes Portage to disable --autounmask-use.
     emerge_common_opts = (
         '--verbose --quiet-build=y --oneshot --jobs="${EMERGE_JOBS}" --load-average="${LOAD_AVG}"'
-        f" --usepkg --usepkg-exclude={shlex.quote(pkg)} --buildpkg-exclude={shlex.quote(pkg)}"
-        " --binpkg-changed-deps=y"
+        f" --usepkg --usepkg-exclude={shlex.quote(pkg)}"
+        + ("" if verify_only else f" --buildpkg-exclude={shlex.quote(pkg)}")
+        + " --binpkg-changed-deps=y"
     )
     if cfg.build.use_binhost:
         emerge_common_opts += " --getbinpkg"
 
-    lines = _render_portage_bootstrap(
-        cfg,
-        overlay_mount=overlay_mount,
-        log_dir=log_dir,
-        extra_dirs=(
-            "/var/cache/binpkgs",
-            "/var/cache/distfiles/git3-src",
-            "/etc/portage/env",
-            "/etc/portage/package.env",
-        ),
-        make_conf_lines=(
-            'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature binpkg-ignore-signature -gpg-keepalive -parallel-fetch buildpkg binpkg-multi-instance parallel-install qa-unresolved-soname-deps"',
-            f"PORTAGE_LOGDIR={shlex.quote(log_dir)}",
-        ),
-    )
-    lines += _render_concurrency_and_cache_setup(enable_compiler_caches=(mode != "dep-resolve"))
-    lines += [
-        "",
-        "# Accept ** for live ebuilds being tested",
-        f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
-        "echo 'FEATURES=\"test\"' > /etc/portage/env/run-tests.conf",
-        "",
-        "# Capture temp build.log, emerge-fetch.log, and process tree into mounted log_dir on failure or timeout",
-        "capture_diag_logs() {",
-        "  for f in /var/tmp/portage/*/*/temp/build.log; do",
-        f'    [[ -f "$f" ]] && cp -a "$f" {shlex.quote(log_dir)}/build.log || true',
-        "  done",
-        f'  [[ -f /var/log/emerge-fetch.log ]] && cp -a /var/log/emerge-fetch.log {shlex.quote(log_dir)}/emerge-fetch.log || true',
-        "}",
-        "trap 'capture_diag_logs' ERR",
-        f"trap 'ps auxf > {shlex.quote(log_dir)}/timeout-ps.log 2>&1 || true; capture_diag_logs; exit 143' TERM INT",
-    ]
+    if verify_only:
+        lines = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            'case "$(uname -m)" in',
+            '  x86_64)  GENTOO_ARCH="amd64" ;;',
+            '  aarch64) GENTOO_ARCH="arm64" ;;',
+            '  *)       GENTOO_ARCH="$(uname -m)" ;;',
+            "esac",
+            'NPROC="${CI_MAKE_JOBS:-$(nproc)}"',
+            'LOAD_AVG="${CI_LOAD_AVERAGE:-${NPROC}}"',
+            'EMERGE_JOBS="${CI_EMERGE_JOBS:-1}"',
+            # Repair containers mount /var/cache/binpkgs read-only; disable buildpkg incrementally
+            # (Portage keeps FEATURES="test" from package.env because FEATURES is incremental).
+            'export FEATURES="-buildpkg"',
+            f"mkdir -p {shlex.quote(log_dir)} /etc/portage/package.use /etc/portage/package.env /etc/portage/env",
+            "echo 'FEATURES=\"test\"' > /etc/portage/env/run-tests.conf",
+        ]
+    else:
+        lines = _render_portage_bootstrap(
+            cfg,
+            overlay_mount=overlay_mount,
+            log_dir=log_dir,
+            extra_dirs=(
+                "/var/cache/binpkgs",
+                "/var/cache/distfiles/git3-src",
+                "/etc/portage/env",
+                "/etc/portage/package.env",
+            ),
+            make_conf_lines=(
+                'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature binpkg-ignore-signature -gpg-keepalive -parallel-fetch buildpkg binpkg-multi-instance parallel-install qa-unresolved-soname-deps"',
+                f"PORTAGE_LOGDIR={shlex.quote(log_dir)}",
+            ),
+        )
+        lines += _render_concurrency_and_cache_setup(enable_compiler_caches=(mode != "dep-resolve"))
+        lines += [
+            "",
+            "# Accept ** for live ebuilds being tested",
+            f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
+            "echo 'FEATURES=\"test\"' > /etc/portage/env/run-tests.conf",
+            "",
+            "# Capture build.log, emerge-fetch.log, patch *.rej hunks (+ context), and ps tree on failure/timeout",
+            "capture_diag_logs() {",
+            "  for f in /var/tmp/portage/*/*/temp/build.log; do",
+            f'    [[ -f "$f" ]] && cp -a "$f" {shlex.quote(log_dir)}/build.log || true',
+            "  done",
+            f'  [[ -f /var/log/emerge-fetch.log ]] && cp -a /var/log/emerge-fetch.log {shlex.quote(log_dir)}/emerge-fetch.log || true',
+            f"  python3 - {shlex.quote(log_dir)} <<'REJEOF' 2>/dev/null || true",
+            "import pathlib, re, sys",
+            "log_dir = pathlib.Path(sys.argv[1])",
+            "rejs = sorted(pathlib.Path('/var/tmp/portage').rglob('*.rej'))[:10]",
+            "if not rejs:",
+            "    sys.exit(0)",
+            "out = []",
+            "for rej in rejs:",
+            "    txt = rej.read_text(encoding='utf-8', errors='replace').strip()",
+            "    blk = f'=== REJECT: {rej} ===\\n{txt[:3000]}'",
+            "    tgt = rej.with_suffix('')",
+            "    if tgt.is_file():",
+            "        m = re.search(r'^@@\\s+-([0-9]+)', txt, re.M)",
+            "        if m:",
+            "            c = max(1, int(m.group(1)))",
+            "            ls = tgt.read_text(encoding='utf-8', errors='replace').splitlines()",
+            "            lo, hi = max(0, c - 35), min(len(ls), c + 45)",
+            "            snip = '\\n'.join(f'{i+1:5d}: {ls[i]}' for i in range(lo, hi))",
+            "            blk += f'\\n--- Target: {tgt} (lines {lo+1}-{hi}) ---\\n{snip[:3000]}'",
+            "    out.append(blk)",
+            "(log_dir / 'patch-rejects.log').write_text('\\n\\n'.join(out) + '\\n', encoding='utf-8')",
+            "REJEOF",
+            "}",
+            "trap 'capture_diag_logs' ERR",
+            f"trap 'ps auxf > {shlex.quote(log_dir)}/timeout-ps.log 2>&1 || true; capture_diag_logs; exit 143' TERM INT",
+        ]
 
     if mode == "dep-resolve":
         lines += [
@@ -568,6 +624,61 @@ def render_health_check_script(
     return "\n".join(lines) + "\n"
 
 
+def render_pkgcheck_script(
+    cfg: AutomationConfig,
+    pkg: str,
+    *,
+    overlay_mount: str = "/overlay",
+) -> str:
+    """Render unified arch-agnostic pkgcheck script for Gentoo CI base image (with cold stage3 fallback)."""
+    repo_name = cfg.overlay.name
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'case "$(uname -m)" in',
+        '  x86_64)  GENTOO_ARCH="amd64"; BINHOST_SUBARCH="x86-64" ;;',
+        '  aarch64) GENTOO_ARCH="arm64"; BINHOST_SUBARCH="arm64" ;;',
+        '  *)       GENTOO_ARCH="$(uname -m)"; BINHOST_SUBARCH="$(uname -m)" ;;',
+        "esac",
+        "mkdir -p /etc/portage/repos.conf /etc/portage/binrepos.conf",
+        'if [[ ! -d /var/db/repos/gentoo/metadata ]]; then',
+        "  emerge-webrsync -q || { sleep 5; emerge-webrsync -q; }",
+        "fi",
+        "cat > /etc/portage/repos.conf/00-gentoo.conf <<'GENTOO'",
+        "[DEFAULT]",
+        "main-repo = gentoo",
+        "",
+        "[gentoo]",
+        "location = /var/db/repos/gentoo",
+        "auto-sync = no",
+        "GENTOO",
+        f"cat > /etc/portage/repos.conf/{repo_name}.conf <<'OVERLAY'",
+        f"[{repo_name}]",
+        f"location = {overlay_mount}",
+        "priority = 100",
+        "auto-sync = no",
+        "OVERLAY",
+        "if ! command -v pkgcheck >/dev/null 2>&1; then",
+        f"  BINHOST_URI={shlex.quote(cfg.build.binhost_uri)}",
+        '  if [[ "${GENTOO_ARCH}" != "amd64" ]]; then',
+        '    BINHOST_URI="${BINHOST_URI/\\/amd64\\/binpackages\\///${GENTOO_ARCH}/binpackages/}"',
+        '    BINHOST_URI="${BINHOST_URI/\\/x86-64\\///${BINHOST_SUBARCH}/}"',
+        "  fi",
+        "  cat > /etc/portage/binrepos.conf/gentoobinhost.conf <<BINHOST",
+        "[gentoobinhost]",
+        "priority = 1",
+        "sync-uri = ${BINHOST_URI}",
+        "verify-signature = false",
+        "BINHOST",
+        '  ACCEPT_LICENSE="*" CONFIG_PROTECT="-*" FEATURES="-sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature binpkg-ignore-signature -gpg-keepalive -parallel-fetch" \\',
+        "    emerge --quiet --oneshot --noreplace --usepkg --getbinpkg --autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y dev-util/pkgcheck",
+        "fi",
+        f"cd {shlex.quote(overlay_mount)}",
+        f"exec pkgcheck scan --color n --exit error {shlex.quote(pkg)}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def render_repair_container_entrypoint(
     cfg: AutomationConfig,
     *,
@@ -584,6 +695,16 @@ def render_repair_container_entrypoint(
         lines = [
             "#!/usr/bin/env bash",
             "set -euo pipefail",
+            "# Guarantee Portage tree exists even if ephemeral cache dir was cleared before hot-scene restore.",
+            "if [[ ! -d /var/db/repos/gentoo/metadata ]]; then",
+            "  emerge-webrsync -q || { sleep 5; emerge-webrsync -q; }",
+            "fi",
+            "# Committed hot-scene images may inherit FEATURES=buildpkg from build-test while /var/cache/binpkgs is :ro.",
+            'echo \'FEATURES="${FEATURES} -buildpkg"\' >> /etc/portage/make.conf',
+            "# Restart sccache daemon inside committed hot-scene containers when sccache is mounted or pre-baked.",
+            'if [[ "${CI_ENABLE_SCCACHE:-0}" == "1" ]] && [[ -s /usr/local/bin/sccache && -x /usr/local/bin/sccache && -d /var/cache/sccache ]]; then',
+            '  su -s /bin/bash portage -c "HOME=/var/tmp/portage SCCACHE_DIR=/var/cache/sccache SCCACHE_CACHE_SIZE=\\"${CI_SCCACHE_CACHE_SIZE:-30G}\\" SCCACHE_IDLE_TIMEOUT=0 /usr/local/bin/sccache --start-server" >/dev/null 2>&1 || true',
+            "fi",
         ]
     else:
         lines = _render_portage_bootstrap(
@@ -600,7 +721,7 @@ def render_repair_container_entrypoint(
                 'FEATURES="${FEATURES} -sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature binpkg-ignore-signature -gpg-keepalive -parallel-fetch parallel-install"',
             ),
         )
-        lines += _render_concurrency_and_cache_setup(enable_compiler_caches=False)
+        lines += _render_concurrency_and_cache_setup(enable_compiler_caches=True)
         lines += [
             f"echo '{pkg} **' >> /etc/portage/package.accept_keywords/overlay",
             "echo 'FEATURES=\"test\"' > /etc/portage/env/run-tests.conf",

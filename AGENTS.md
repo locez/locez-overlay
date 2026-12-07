@@ -14,21 +14,23 @@ This document is the primary operating manual for human maintainers and AI codin
   - `metadata/autobump.toml` (plus optional `metadata/autobump.d/**/*.toml`) — Single declarative source of truth for all package automation, build/test modes, retention policies, and notifications.
   - `.github/smoke/<category>/<pn>.sh` — Multi-line integration smoke-test scripts (shared helpers in `.github/smoke/_shared/`; editing a `_shared/` helper automatically triggers tests for all referencing packages).
   - `.github/autobump/README.md` — Public architecture, trigger matrix, and contributor documentation.
-  - `.github/autobump/engine/` — 100% overlay-agnostic Python automation engine (stdlib only, Python 3.11+).
+  - `.github/docker/` — Zero-secret multi-arch (`amd64` + `arm64`) Gentoo CI base image (`Dockerfile.ci-base`, `.dockerignore`, `audit-ci-base.sh`) pre-baking `desktop/systemd` profile, `pkgcheck`, `git`, `ccache`, `sccache`, and `merry`.
+  - `.github/autobump/engine/` — 100% overlay-agnostic Python automation engine (stdlib only, Python 3.11+): unified `sandbox.py` (`GentooSandbox`), full-Python `pipeline.py` (`RepairPipeline`), `repair.py` + `repair_diag.py`, `builder.py`, `cache.py`, `cli.py` (including container-side `ci-tool`).
   - `.github/autobump/engine/plugins/` — `StrategyPlugin`-registered bump strategies (`pypi`, `github-release`, `cider`, `proton-ge`, `dwproton`, `tencent-qq`, `qqmusic`, `wechat`, `feishu`, `dingtalk`, `wps-office`, `go-vendor`, `rust-vendor`, `rust-crates`, `zig-vendor`, `kernel-xanmod`, `kernel-cachyos`).
   - `.github/worker/` — Zero-dependency Cloudflare Worker (`overlay.locez.com`) 302 signing redirector for QQ/WPS (`worker.js` + `worker.test.mjs`).
   - `overlay.distfiles_repo` (`locez/locez-overlay-distfiles`) — Dedicated public GitHub repo hosting Go/Rust/Zig `${P}-deps.tar.xz` tarballs under release tag `${CATEGORY}-${PN}-${PV}`.
-  - `.github/autobump/tests/test_engine.py` — Zero-dependency `unittest` suite (also enforces architectural guardrails & Python↔Worker signing contracts).
-  - `.github/actions/gentoo-build-test/action.yml` — Reusable Composite Action running real `gentoo/stage3` builds + smoke tests (`mode: build-test`) or full-overlay dep-resolve + URL probes (`mode: health-check`) with daily Portage tree cache and weekly CI binpkg cache.
-  - `.github/actions/ai-repair-flow/action.yml` — Reusable Composite Action encapsulating policy/dedup gating (`ai-repair-gate`) -> local cache + cached `merry` -> isolated stage3 repair -> 2-round closed-loop `pkgcheck` + clean `stage3` verification -> Draft PR & notification.
+  - `.github/autobump/tests/test_engine.py` — Zero-dependency `unittest` suite enforcing security/secret-isolation guardrails, container runtime/pipeline contracts, and Python↔Worker signing contracts.
+  - `.github/actions/gentoo-build-test/action.yml` — Thin Composite Action delegating `build-test` / `health-check` to `main.py ci-build` (`GentooSandbox`).
+  - `.github/actions/ai-repair-flow/action.yml` — Thin process-isolated Composite Action delegating closed-loop repair (`ci-repair-run`, AI secrets only) and Draft PR/Issue publishing (`ci-repair-publish`, GitHub/Telegram secrets only) to `engine/pipeline.py`.
   - `.github/workflows/`:
+    - `ci-base-image.yml` — Daily/manual secret-free multi-arch (`amd64` + `arm64`) GHCR base image build + pre-push secret/hygiene audit on ephemeral GitHub-hosted runners (never runs on `pull_request`).
     - `pkgcheck.yml` — Unit tests + Worker tests + YAML syntax check + `pkgcheck` (offline on push/PR, `--net` on weekly schedule).
     - `build-test.yml` — Real `gentoo/stage3` build & smoke-test for changed packages on PRs and direct pushes to `master` (skipping `github-actions[bot]` events; plus manual `workflow_dispatch` and `workflow_call`).
     - `autobump.yml` + `_autobump-package.yml` — Scheduled/manual version detection & ZFS unlock checks fanning out into independent per-package reusable pipelines (`bump` -> `pkgcheck` -> `stage3` X64 -> independent ARM64 verification -> `publish-pr`/`merge-pr` or deduped failure Issue/Telegram + `ai-repair-flow`).
     - `python-compat.yml` — Weekly/manual `PYTHON_COMPAT` sync against official Gentoo `profiles/desc/python_targets.desc` (adds latest active `python3_X`, drops EOL targets, verifies via `pkgcheck` + `stage3`, auto-merges on pass).
     - `weekly-health.yml` — Weekly full-overlay `dep-resolve` sweep + signer/upstream URL health probes (`gentoo-build-test` `mode: health-check`) and `9999` live ebuild builds across supported arches.
     - `build-deps.yml` — Maintainer-triggered (`/build-deps` PR comment or `workflow_dispatch`) Go/Rust/Zig `${P}-deps.tar.xz` builder on ephemeral `ubuntu-latest` that resolves `__DEPS_TARBALL_URI__` placeholders, skips already-hosted tarballs, verifies via `pkgcheck` + `stage3`, and pushes the updated ebuild + `Manifest` back to the PR.
-    - `ai-repair.yml` — Manual `/ai-fix` Issue/PR comment & `workflow_dispatch` trigger with arch-aware `plan` -> `repair` routing (`x64` or `arm64` via `<!-- autobump-meta -->` or `--arch`) using `parse-issue-meta` + `ai-repair-flow` (Draft PR only).
+    - `ai-repair.yml` — Manual `/ai-fix` Issue/PR comment & `workflow_dispatch` trigger with arch-aware `plan` -> `repair` -> `cross-arch-verify` routing (`x64` or `arm64` via `<!-- autobump-meta -->` or `--arch`) using `parse-issue-meta` + `ai-repair-flow` (Draft PR only).
 
 ---
 

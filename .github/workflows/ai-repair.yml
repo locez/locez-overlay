@@ -200,6 +200,10 @@ jobs:
       pull-requests: write
       issues: write
       actions: read
+    outputs:
+      pr_num: ${{ steps.ai_flow.outputs.pr-num }}
+      other_arch: ${{ steps.cross_arch.outputs.other_arch }}
+      other_runner: ${{ steps.cross_arch.outputs.other_runner }}
 
     steps:
       - uses: actions/checkout@v7
@@ -251,17 +255,30 @@ jobs:
           fi
 
           BASE_CTX_ARGS=()
-          # Best-effort: restore arch-specific or legacy failure-context artifact from original failed workflow run
-          if [ -n "$ORIG_RUN_ID" ]; then
+          CANDIDATE_RUN_IDS=()
+          if [ "$IS_PR" = "true" ] && [ -n "$PR_HEAD_REF" ]; then
+            # Inspect up to 5 recent failed runs so an earlier build-test run with failure-context-*
+            # is not shadowed by a newer pkgcheck.yml failure without artifacts.
+            while IFS= read -r rid; do
+              [ -n "$rid" ] && CANDIDATE_RUN_IDS+=("$rid")
+            done < <(gh run list --branch "$PR_HEAD_REF" --status failure --limit 5 --json databaseId -q '.[].databaseId' 2>/dev/null || true)
+          fi
+          [ -n "$ORIG_RUN_ID" ] && CANDIDATE_RUN_IDS+=("$ORIG_RUN_ID")
+          # Best-effort: restore arch-specific or legacy failure-context artifact from failed workflow runs
+          # (note: cross-arch-verify failures triggered via issue_comment run on default branch and pass their
+          # failure tail directly through the PR comment <details> excerpt captured by ISSUE_COMMENTS_ARGS).
+          if [ "${#CANDIDATE_RUN_IDS[@]}" -gt 0 ]; then
             mkdir -p "${{ runner.temp }}/orig-failure"
-            for ART_NAME in "failure-context-${SLUG}-${ARCH}" "failure-context-${SLUG}"; do
-              if gh run download "$ORIG_RUN_ID" -n "$ART_NAME" -D "${{ runner.temp }}/orig-failure" 2>/dev/null; then
-                if [ -f "${{ runner.temp }}/orig-failure/failure-context.json" ]; then
-                  BASE_CTX_ARGS=(--base-context "${{ runner.temp }}/orig-failure/failure-context.json")
-                  echo "Restored original failure-context.json (${ART_NAME}) from workflow run ${ORIG_RUN_ID}."
-                  break
+            for TRY_RUN_ID in "${CANDIDATE_RUN_IDS[@]}"; do
+              for ART_NAME in "failure-context-${SLUG}-${ARCH}" "failure-context-${SLUG}"; do
+                if gh run download "$TRY_RUN_ID" -n "$ART_NAME" -D "${{ runner.temp }}/orig-failure" 2>/dev/null; then
+                  if [ -f "${{ runner.temp }}/orig-failure/failure-context.json" ]; then
+                    BASE_CTX_ARGS=(--base-context "${{ runner.temp }}/orig-failure/failure-context.json")
+                    echo "Restored original failure-context.json (${ART_NAME}) from workflow run ${TRY_RUN_ID}."
+                    break 2
+                  fi
                 fi
-              fi
+              done
             done
           fi
 
@@ -285,6 +302,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${CTX_ARGS[@]}"
 
       - name: Run guarded AI repair, verify & open Draft PR
+        id: ai_flow
         uses: ./.github/actions/ai-repair-flow
         with:
           package: ${{ needs.plan.outputs.pkg }}
@@ -327,3 +345,96 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+      - name: Check whether complementary arch needs cross-arch verification
+        id: cross_arch
+        if: steps.ai_flow.outputs.pr-num != ''
+        run: |
+          set -euo pipefail
+          LIVE_FLAG=""
+          [ "${{ needs.plan.outputs.live }}" = "true" ] && LIVE_FLAG="--live"
+          CUR_ARCH="${{ needs.plan.outputs.arch }}"
+          CANDIDATE=$([ "$CUR_ARCH" = "x64" ] && echo "arm64" || echo "x64")
+          HAS_OTHER=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py package-arches --pkg "${{ needs.plan.outputs.pkg }}" $LIVE_FLAG | jq -r --arg a "$CANDIDATE" '.arches | index($a) != null')
+          if [ "$HAS_OTHER" = "true" ]; then
+            echo "other_arch=${CANDIDATE}" >> "$GITHUB_OUTPUT"
+            if [ "$CANDIDATE" = "arm64" ]; then
+              echo 'other_runner=["self-hosted","Linux","ARM64"]' >> "$GITHUB_OUTPUT"
+            else
+              echo 'other_runner=["self-hosted","Linux","X64"]' >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "other_arch=" >> "$GITHUB_OUTPUT"
+            echo 'other_runner=["self-hosted","Linux","X64"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  cross-arch-verify:
+    name: cross-arch-verify (${{ needs.plan.outputs.pkg }}, ${{ needs.repair.outputs.other_arch }})
+    needs: [plan, repair]
+    if: needs.repair.outputs.pr_num != '' && needs.repair.outputs.other_arch != ''
+    runs-on: ${{ fromJson(needs.repair.outputs.other_runner || '["self-hosted","Linux","X64"]') }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Checkout AI Draft PR branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.branch }}
+          fetch-depth: 0
+
+      - name: Verify AI patch on complementary arch in Gentoo stage3
+        id: verify
+        timeout-minutes: 75
+        continue-on-error: true
+        uses: ./.github/actions/gentoo-build-test
+        with:
+          package: ${{ needs.plan.outputs.pkg }}
+          live: ${{ needs.plan.outputs.live }}
+          python-target: ${{ needs.plan.outputs.python_target }}
+          log-dir: ${{ runner.temp }}/cross-arch-logs
+          timeout-minutes: "65"
+
+      - name: Upload cross-arch failure logs
+        if: always() && steps.verify.outcome != 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: cross-arch-logs-${{ needs.plan.outputs.slug }}-${{ needs.repair.outputs.other_arch }}
+          path: ${{ runner.temp }}/cross-arch-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Comment cross-arch verification result on Draft PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          OTHER="${{ needs.repair.outputs.other_arch }}"
+          if [ "${{ steps.verify.outcome }}" = "success" ]; then
+            gh pr comment "${{ needs.repair.outputs.pr_num }}" --body "✅ Cross-arch Gentoo \`stage3\` verification passed on \`${OTHER}\` (${RUN_URL}). Both architectures are now verified."
+          else
+            COMMENT_FILE="${{ runner.temp }}/cross-arch-fail.md"
+            {
+              echo "⚠️ Cross-arch Gentoo \`stage3\` verification **failed** on \`${OTHER}\` (${RUN_URL}). Reply with \`/ai-fix --arch ${OTHER}\` to iterate on this PR."
+              for LOG_CAND in "${{ runner.temp }}/cross-arch-logs/patch-rejects.log" "${{ runner.temp }}/cross-arch-logs/build.log" "${{ runner.temp }}/cross-arch-logs/console.log"; do
+                if [ -s "$LOG_CAND" ]; then
+                  echo ""
+                  echo "<details>"
+                  echo "<summary>Cross-arch failure excerpt (\`$(basename "$LOG_CAND")\`)</summary>"
+                  echo ""
+                  echo '```text'
+                  tail -n 120 "$LOG_CAND"
+                  echo '```'
+                  echo "</details>"
+                  break
+                fi
+              done
+            } > "$COMMENT_FILE"
+            gh pr comment "${{ needs.repair.outputs.pr_num }}" --body-file "$COMMENT_FILE"
+            exit 1
+          fi

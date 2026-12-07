@@ -304,11 +304,18 @@ def notify_event(
         if detail:
             gh_body += f"```\n{detail.strip()[:4000]}\n```\n\n"
         if build_params:
-            use_str = " ".join(build_params["use"]) if build_params["use"] else "(default)"
+            use_sets = build_params.get("use_sets") or []
+            if len(use_sets) > 1:
+                use_str = " | ".join(" ".join(s) or "(default)" for s in use_sets)
+            else:
+                use_str = " ".join(build_params["use"]) if build_params["use"] else "(default)"
+            mode_flags = f"test={str(build_params['test']).lower()}, live={str(build_params['live']).lower()}"
+            if build_params.get("check_kconfig"):
+                mode_flags += ", check_kconfig=true"
             param_lines = [
                 "### Build Parameters",
                 f"- **Atom**: `{build_params['atom']}`",
-                f"- **Mode**: `{build_params['build_mode']}` (`test={str(build_params['test']).lower()}`, `live={str(build_params['live']).lower()}`)",
+                f"- **Mode**: `{build_params['build_mode']}` (`{mode_flags}`)",
                 f"- **USE**: `{use_str}`",
             ]
             if build_params["python_target"]:

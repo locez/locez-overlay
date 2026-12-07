@@ -20,11 +20,12 @@ if str(AUTOBUMP_DIR) not in sys.path:
 from engine.builder import (
     render_container_test_script,
     render_health_check_script,
+    render_pkgcheck_script,
     render_repair_container_entrypoint,
     resolve_target_atom,
 )
 from engine.cache import CachePrunePolicy, prune_local_cache
-from engine.cli import detect_shared_smoke_dependents, detect_toml_changed_packages, resolve_package_arches
+from engine.cli import detect_shared_smoke_dependents, detect_toml_changed_packages, main as cli_main, resolve_package_arches
 from engine.common import BumpError, BumpSkip, bump_ebuild_copyright_year, get_local_version, version_key
 from engine.context import FailureContext, extract_issue_failure_info, format_trusted_issue_comments
 from engine.deps import (
@@ -56,11 +57,11 @@ from engine.notify import (
     format_telegram_event,
     parse_issue_meta,
 )
+from engine.pipeline import publish_repair_result, run_repair_pipeline
 from engine.plugins import PLUGINS, STRATEGIES
 from engine.plugins.antigravity import bump_antigravity_cli
 from engine.plugins.base import BumpContext
 from engine.plugins.cn_apps import WPS_SECURITY_KEY, sign_wps_url
-from engine.plugins.kernel import _extract_filesdir_patches
 from engine.plugins.rust import parse_crates_from_ebuild
 from engine.plugins.simple import bump_github_release
 from engine.plugins.tencent import QQ_SIGN_API_URL, bump_qqmusic, sign_tencent_qq_url
@@ -89,6 +90,7 @@ from engine.repair import (
     validate_allowed_changes,
 )
 from engine.retention import ebuild_forbids_zfs, ebuild_supports_zfs, must_keep_for_zfs
+from engine.sandbox import GentooSandbox, PkgcheckResult, SandboxRunResult, resolve_cache_layout
 from engine.schema import (
     AutomationConfig,
     BuildSpec,
@@ -290,17 +292,6 @@ class TestRetentionAndKernelHelpers(unittest.TestCase):
             self.assertTrue(must_keep_for_zfs(root, "sys-kernel/xanmod-sources", eb_725, "7.3.7", txt_736, "7.2"))
             # Replacing 7.2.5 with a ZFS-compatible 7.2.15 -> safe (keep=False)
             self.assertFalse(must_keep_for_zfs(root, "sys-kernel/xanmod-sources", eb_725, "7.2.15", txt_725, "7.2"))
-
-    def test_extract_filesdir_patches(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            pdir = Path(tmp) / "sys-kernel/xanmod-sources"
-            files_dir = pdir / "files"
-            files_dir.mkdir(parents=True)
-            patch_name = "xanmod-sources-7.2-x86-native-cache-shift.patch"
-            (files_dir / patch_name).write_text("--- a/x\n+++ b/x\n", encoding="utf-8")
-            eb_text = 'EAPI=8\nsrc_prepare() {\n\teapply "${FILESDIR}/${PN}-7.2-x86-native-cache-shift.patch"\n}\n'
-            patches = _extract_filesdir_patches(eb_text, pdir, "xanmod-sources", "7.3.6")
-            self.assertEqual([p.name for p in patches], [patch_name])
 
     def test_version_key_ordering(self) -> None:
         self.assertLess(version_key("7.2.5"), version_key("7.2.15"))
@@ -602,10 +593,11 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             prompt_text = render_repair_prompt(ctx, cfg, hot_scene=True)
             self.assertIn("app-misc/bilihud", prompt_text)
             self.assertIn("$gentoo-overlay-repair", prompt_text)
-            self.assertIn("fully unattended, non-interactive CI job", prompt_text)
-            self.assertIn("do NOT exit early before closing the full fix-and-verify loop", prompt_text)
-            self.assertIn("/overlay/.github/smoke/app-misc/bilihud.sh", prompt_text)
-            self.assertIn("Exact CI Build & Reproduction Parameters", prompt_text)
+            self.assertIn("Fully unattended, non-interactive CI job", prompt_text)
+            self.assertIn("ci-tool pkgcheck", prompt_text)
+            self.assertIn("ci-tool verify", prompt_text)
+            self.assertIn("ci-tool verdict", prompt_text)
+            self.assertIn("Exact CI Build & Verification Matrix", prompt_text)
             self.assertIn("PYTHON_TARGET**: `python3_15`", prompt_text)
             self.assertIn("Current Ebuild (`app-misc/bilihud/bilihud-9999.ebuild`)", prompt_text)
             self.assertIn("PYTHON_COMPAT=( python3_{13..15} )", prompt_text)
@@ -942,6 +934,285 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
                         f"CI (autobump.yml): {pkg} uses nvchecker source={spec.detect['source']!r}, "
                         f"which requires extra {needed!r} in nvchecker[...].",
                     )
+
+        # Base image secret-leak & hygiene guardrails
+        docker_dir = REPO_ROOT / ".github" / "docker"
+        dockerfile = (docker_dir / "Dockerfile.ci-base").read_text(encoding="utf-8")
+        self.assertEqual((docker_dir / ".dockerignore").read_text(encoding="utf-8").strip().splitlines()[-1], "*")
+        self.assertNotRegex(dockerfile, r"(?im)^\s*(?:COPY|ADD)\b", "SECURITY: Dockerfile.ci-base must never COPY host/repo files")
+        self.assertNotRegex(
+            dockerfile,
+            r"(?im)^\s*(?:ARG|ENV)\s+[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)",
+            "SECURITY: Dockerfile.ci-base must never declare secret ARG/ENV variables",
+        )
+        subprocess.run(["bash", "-n", str(docker_dir / "audit-ci-base.sh")], check=True)
+
+        base_wf = (workflows_dir / "ci-base-image.yml").read_text(encoding="utf-8")
+        self.assertNotRegex(base_wf, r"(?m)^\s*pull_request(?:_target)?\s*:", "SECURITY: ci-base-image.yml must never run on pull_request")
+        self.assertNotIn("self-hosted", base_wf, "SECURITY: ci-base-image.yml must build on ephemeral GitHub-hosted runners")
+        self.assertIn("context: .github/docker", base_wf)
+        self.assertLess(
+            base_wf.index("audit-ci-base.sh"),
+            base_wf.index("uses: docker/login-action"),
+            "SECURITY: Image secret audit must execute BEFORE GHCR login and push",
+        )
+        self.assertNotIn("locez", base_wf.lower(), "ARCHITECTURE: ci-base-image.yml must remain overlay-agnostic")
+
+        # Process-level secret isolation in ai-repair-flow/action.yml & deletion of legacy run-pkgcheck.sh
+        self.assertFalse((REPO_ROOT / ".github" / "actions" / "ai-repair-flow" / "run-pkgcheck.sh").exists())
+        ai_action = (REPO_ROOT / ".github" / "actions" / "ai-repair-flow" / "action.yml").read_text(encoding="utf-8")
+        run_sec = ai_action[ai_action.index("id: run_pipeline") : ai_action.index("- name: Upload redacted")]
+        pub_sec = ai_action[ai_action.index("id: publish") :]
+        self.assertNotRegex(run_sec, r"(?m)^\s*(?:GH_TOKEN|GITHUB_TOKEN|TELEGRAM_BOT_TOKEN)\s*:", "SECURITY: GH/Telegram tokens must not be in ci-repair-run step env")
+        self.assertNotRegex(pub_sec, r"(?m)^\s*(?:MERRY_API_KEY|AI_REPAIR_API_KEY)\s*:", "SECURITY: AI API keys must not be in ci-repair-publish step env")
+
+    def test_sandbox_pkgcheck_and_ci_tool_contracts(self) -> None:
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        cfg = load_config(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Unified pkgcheck script is valid bash and configures gentoo + overlay repos
+            pk_script = render_pkgcheck_script(cfg, "sys-kernel/cachyos-sources")
+            self.assertIn("00-gentoo.conf", pk_script)
+            self.assertIn("exec pkgcheck scan --color n --exit error sys-kernel/cachyos-sources", pk_script)
+            sp = root / "pkgcheck.sh"
+            sp.write_text(pk_script, encoding="utf-8")
+            subprocess.run(["bash", "-n", str(sp)], check=True)
+
+            # 1b. Exact profile target check + hot_scene Portage tree fallback (Blocker 1 & 4)
+            build_script = render_container_test_script(cfg, cfg.get_package("app-misc/bilihud"), atom="=app-misc/bilihud-9999")
+            self.assertIn('readlink -f /etc/portage/make.profile', build_script)
+            hot_entry = render_repair_container_entrypoint(cfg, pkg="app-misc/bilihud", hot_scene=True)
+            self.assertIn("emerge-webrsync", hot_entry)
+
+            # 2. GentooSandbox: tree_ready flag + image fallback + self-hosted ARM64 daily stale refresh
+            layout = resolve_cache_layout({"RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_ARCH": "ARM64"}, temp_root=root)
+            self.assertEqual(layout.to_cache_keys()["tree_ready"], "false")
+            (layout.tree_dir / "metadata").mkdir(parents=True)
+            self.assertEqual(layout.to_cache_keys()["tree_ready"], "true")
+
+            pulled: list[str] = []
+
+            def stale_arm64_runner(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if cmd[:2] == ["docker", "image"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="2020-01-01T00:00:00Z\n", stderr="")
+                if cmd[:2] == ["docker", "pull"]:
+                    pulled.append(cmd[2])
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            sb_arm = GentooSandbox(cfg, layout, runner=stale_arm64_runner, temp_root=root)
+            img_arm, prebaked_arm = sb_arm.resolve_image()
+            self.assertTrue(prebaked_arm)
+            self.assertEqual(pulled, [cfg.build.ci_base_image])
+
+            def fail_ci_pull(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if cmd[:2] == ["docker", "image"] or (cmd[:2] == ["docker", "pull"] and "ci-base" in cmd[2]):
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="manifest unknown")
+                if cmd[:2] == ["docker", "run"]:
+                    return subprocess.CompletedProcess(cmd, 2, stdout="pkgcheck scan: error: repo init failed: repo 'locez' has missing masters: 'gentoo'\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            sb = GentooSandbox(cfg, layout, runner=fail_ci_pull, temp_root=root)
+            img, prebaked = sb.resolve_image()
+            self.assertEqual(img, cfg.build.stage3_image)
+            self.assertFalse(prebaked)
+
+            # 3. run_pkgcheck classifies harness failure as exit 125 infra error
+            pk_res = sb.run_pkgcheck("sys-kernel/cachyos-sources", root / "pk.log")
+            self.assertEqual(pk_res.returncode, 125)
+            self.assertTrue(pk_res.is_infra_error)
+            self.assertIn("missing masters", pk_res.reason)
+
+            # 4. ci-tool pkgcheck cold stage3 fallback (when pkgcheck binary absent) & verdict schema
+            ran_fallback: list[list[str]] = []
+            with (
+                patch("engine.cli.shutil.which", return_value=None),
+                patch("engine.cli.subprocess.run", side_effect=lambda c, **_kw: (ran_fallback.append(c), subprocess.CompletedProcess(c, 0))[1]),
+            ):
+                rc_pk = cli_main(["--repo", str(REPO_ROOT), "ci-tool", "--pkg", "sys-kernel/cachyos-sources", "pkgcheck"])
+            self.assertEqual(rc_pk, 0)
+            self.assertEqual(ran_fallback[0][0], "bash")
+
+            verdict_out = root / "verdict.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_ok = cli_main(
+                    [
+                        "--repo", str(REPO_ROOT),
+                        "ci-tool", "--pkg", "sys-kernel/cachyos-sources",
+                        "verdict", "--outcome", "patched", "--layer", "L3",
+                        "--root-cause", "BORE hunk shifted",
+                        "--change", "files/adapt.patch: rebased",
+                        "--verify", "ci-tool verify -> exit 0",
+                        "--out", str(verdict_out),
+                    ]
+                )
+                rc_bad = cli_main(
+                    ["--repo", str(REPO_ROOT), "ci-tool", "--pkg", "sys-kernel/cachyos-sources", "verdict", "--outcome", "bogus", "--out", str(verdict_out)]
+                )
+            self.assertEqual(rc_ok, 0)
+            saved = json.loads(verdict_out.read_text(encoding="utf-8"))
+            self.assertEqual(saved["outcome"], "patched")
+            self.assertEqual(saved["changes"], ["files/adapt.patch: rebased"])
+            self.assertEqual(rc_bad, 2)
+
+    def test_repair_pipeline_state_machine_and_publish(self) -> None:
+        cfg = load_config(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx_file = root / "ctx.json"
+            FailureContext(pkg="app-misc/bilihud", stage="build-test", local_ver="1.0", target_ver="1.1", summary="failed").write(ctx_file)
+            layout = resolve_cache_layout({"RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_ARCH": "X64"}, temp_root=root)
+
+            # Case A: Round 1 hits CI infra error -> MUST short-circuit without running Round 2 & preserve R1 patch
+            removed_imgs: list[str] = []
+
+            class InfraSandbox(GentooSandbox):
+                def resolve_image(self, *, refresh_daily: bool = False) -> tuple[str, bool]:
+                    return "ghcr.io/test/ci-base:latest", True
+
+                def ensure_merry_binary(self, *, prebaked: bool, requested_version: str = "", temp_dir: Path) -> Path | None:
+                    return None
+
+                def run_pkgcheck(self, pkg: str, log_file: Path, *, timeout_seconds: int = 600) -> PkgcheckResult:
+                    log_file.write_text("repo init failed: missing masters\n", encoding="utf-8")
+                    return PkgcheckResult(returncode=125, is_infra_error=True, reason="missing masters", image="ci-base", log_file=str(log_file))
+
+                def remove_images(self, *tags: str) -> None:
+                    removed_imgs.extend(t for t in tags if t)
+
+            calls: list[int] = []
+
+            def fake_repair(_cfg: AutomationConfig, _cf: Path, **kw: Any) -> dict[str, Any]:
+                calls.append(len(calls) + 1)
+                patch_out = kw["patch_out"]
+                patch_out.write_text("--- a/f\n+++ b/f\n", encoding="utf-8")
+                return {"status": "patched", "patch_file": str(patch_out), "report_markdown": "Fixed it."}
+
+            sb_infra = InfraSandbox(cfg, layout, temp_root=root)
+            summary_md = root / "step-summary.md"
+            pipe_a = run_repair_pipeline(
+                cfg,
+                pkg="app-misc/bilihud",
+                context_file=ctx_file,
+                log_dir=root / "logs-a",
+                sandbox=sb_infra,
+                max_verify_rounds=2,
+                step_summary_path=summary_md,
+                repair_fn=fake_repair,
+            )
+            self.assertEqual(calls, [1], "Infra error in Round 1 must short-circuit Round 2")
+            self.assertTrue(pipe_a["infra_error"])
+            self.assertFalse(pipe_a["verified"])
+            self.assertEqual(pipe_a["patch_files"], ["ai-candidate-round1.patch"])
+            self.assertTrue(any("ai-repair-r1-warm" in img for img in removed_imgs))
+            self.assertIn("Infra Error", summary_md.read_text(encoding="utf-8"))
+
+            comments: list[str] = []
+            pub_a = publish_repair_result(
+                cfg,
+                pkg="app-misc/bilihud",
+                gate_result={"should_run": True},
+                pipeline_result=pipe_a,
+                branch="ai-fix/bilihud",
+                commit_message="fix",
+                pr_title="title",
+                pr_body="body",
+                notify_title="nt",
+                run_url="https://example/run/1",
+                issue_number="63",
+                strict=True,
+                comment_fn=lambda _n, body: comments.append(body),
+            )
+            self.assertTrue(pub_a["strict_failed"])
+            self.assertIn("CI Verification Harness Error", comments[0])
+            self.assertIn("ai-candidate-round1.patch", comments[0])
+
+            # Case B: Round 1 fails clean stage3 -> Round 2 hot-scene succeeds -> Draft PR opened & notified
+            s3_calls = {"n": 0}
+            seen_hot: list[tuple[int, str, bool]] = []
+
+            class TwoRoundSandbox(InfraSandbox):
+                def run_pkgcheck(self, pkg: str, log_file: Path, *, timeout_seconds: int = 600) -> PkgcheckResult:
+                    log_file.write_text("", encoding="utf-8")
+                    return PkgcheckResult(returncode=0, is_infra_error=False, reason="", image="ci-base", log_file=str(log_file))
+
+                def run_build_test(self, **kw: Any) -> SandboxRunResult:
+                    s3_calls["n"] += 1
+                    ld = Path(kw["log_dir"])
+                    ld.mkdir(parents=True, exist_ok=True)
+                    if s3_calls["n"] == 1:
+                        (ld / "build.log").write_text("pytest failed: assertion error\n", encoding="utf-8")
+                        return SandboxRunResult(returncode=1, image="ci-base", prebaked=True, failure_image=kw["save_failure_image"])
+                    return SandboxRunResult(returncode=0, image="ci-base", prebaked=True)
+
+            def fake_repair_2(_cfg: AutomationConfig, _cf: Path, **kw: Any) -> dict[str, Any]:
+                r = len(seen_hot) + 1
+                seen_hot.append((r, kw["container_image"], kw["hot_scene"]))
+                patch_out = kw["patch_out"]
+                patch_out.write_text(f"diff round {r}\n", encoding="utf-8")
+                return {"status": "patched", "patch_file": str(patch_out), "pr_report_markdown": f"### Root Cause\nRound {r} fix"}
+
+            pipe_b = run_repair_pipeline(
+                cfg,
+                pkg="app-misc/bilihud",
+                context_file=ctx_file,
+                log_dir=root / "logs-b",
+                sandbox=TwoRoundSandbox(cfg, layout, temp_root=root),
+                max_verify_rounds=2,
+                repair_fn=fake_repair_2,
+            )
+            self.assertTrue(pipe_b["verified"])
+            self.assertEqual(pipe_b["rounds"], 2)
+            self.assertEqual(pipe_b["patch_files"], ["ai-candidate-round1.patch", "ai-candidate-round2.patch"])
+            self.assertTrue(seen_hot[1][2], "Round 2 should reuse Round 1 failure hot-scene image")
+
+            pr_calls: list[dict[str, Any]] = []
+            notified: list[str] = []
+            comments.clear()
+            pub_b = publish_repair_result(
+                cfg,
+                pkg="app-misc/bilihud",
+                gate_result={"should_run": True},
+                pipeline_result=pipe_b,
+                branch="ai-fix/bilihud",
+                commit_message="fix",
+                pr_title="[AI Draft] fix",
+                pr_body="body",
+                notify_title="ready",
+                run_url="https://example/run/2",
+                issue_number="63",
+                strict=True,
+                publish_pr_fn=lambda _c, **kw: (pr_calls.append(kw), {"pr_url": "https://example/pull/99", "pr_num": "99"})[1],
+                notify_fn=lambda _c, **kw: (notified.append(kw["event"]), {})[1],
+                comment_fn=lambda _n, body: comments.append(body),
+            )
+            self.assertFalse(pub_b["strict_failed"])
+            self.assertEqual(pub_b["pr_num"], "99")
+            self.assertTrue(pr_calls[0]["draft"])
+            self.assertIn("Round 2 fix", pr_calls[0]["pr_body"])
+            self.assertEqual(notified, ["ai_draft_pr"])
+            self.assertIn("https://example/pull/99", comments[0])
+
+            # Case C: ensure_merry_binary download failure returns structured infra_error instead of crashing
+            class BrokenMerrySandbox(InfraSandbox):
+                def ensure_merry_binary(self, *, prebaked: bool, requested_version: str = "", temp_dir: Path) -> Path | None:
+                    raise RuntimeError("curl: TLS timeout")
+
+            pipe_c = run_repair_pipeline(
+                cfg,
+                pkg="app-misc/bilihud",
+                context_file=ctx_file,
+                log_dir=root / "logs-c",
+                sandbox=BrokenMerrySandbox(cfg, layout, temp_root=root),
+                max_verify_rounds=2,
+            )
+            self.assertEqual(pipe_c["status"], "failed")
+            self.assertTrue(pipe_c["infra_error"])
+            self.assertIn("TLS timeout", pipe_c["infra_reason"])
 
     def test_publish_pr_and_merge_pr_flow(self) -> None:
         from unittest.mock import patch

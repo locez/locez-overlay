@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 from ..common import (
@@ -19,7 +17,6 @@ from ..common import (
     http_get_text,
     list_release_ebuilds,
     parse_manifest,
-    run,
     version_key,
     write_manifest,
 )
@@ -147,17 +144,6 @@ def _download_genpatches(series: str, gp_ver: str, work: Path) -> tuple[tuple[st
     return results[0], results[1]
 
 
-def _extract_filesdir_patches(eb_text: str, pdir: Path, pn: str, pv: str) -> list[Path]:
-    """Discover local patches referenced via `eapply "${FILESDIR}/..."` in an ebuild."""
-    patches: list[Path] = []
-    for raw in re.findall(r'eapply\s+"?\$\{FILESDIR\}/([^"\s]+)"?', eb_text):
-        resolved = raw.replace("${PN}", pn).replace("${PV}", pv).replace("${P}", f"{pn}-{pv}")
-        candidate = pdir / "files" / resolved
-        if candidate.is_file():
-            patches.append(candidate)
-    return patches
-
-
 def _finalize_kernel_manifest(
     ctx: BumpContext,
     *,
@@ -222,26 +208,8 @@ def bump_xanmod(ctx: BumpContext) -> None:
         ctx.work / xm_patch,
     )
 
-    test_dir = ctx.work / "xanmod_test"
-    test_dir.mkdir(parents=True, exist_ok=True)
-    for tar in (linux_dl, gp_base_dl, gp_extras_dl):
-        run(["tar", "-xf", str(tar), "-C", str(test_dir)])
-    xm_raw = test_dir / f"patch-{new_ver}-xanmod{xm_ver}"
-    with xm_raw.open("wb") as out:
-        res = subprocess.run(["xz", "-dc", str(xm_dl)], stdout=out, stderr=subprocess.PIPE)
-        if res.returncode != 0:
-            raise BumpError(f"Failed to decompress {xm_patch}: {res.stderr.decode()}")
-
-    kdir = test_dir / f"linux-{series}"
-    run(["patch", "-p1", "-s", "--no-backup-if-mismatch", "-i", str(xm_raw)], cwd=kdir)
-    for local_patch in _extract_filesdir_patches(eb_text, ctx.pkg_dir, ctx.spec.pn, new_ver):
-        run(["patch", "-p1", "-s", "--no-backup-if-mismatch", "-i", str(local_patch)], cwd=kdir)
-    for p in sorted(test_dir.glob("10*linux*patch")):
-        p.unlink()
-    for p in sorted(test_dir.glob("*.patch")):
-        run(["patch", "-p1", "-s", "--no-backup-if-mismatch", "-i", str(p)], cwd=kdir)
-    shutil.rmtree(test_dir)
-
+    # Patch application, local FILESDIR patches, and Kconfig verification run inside real
+    # Gentoo stage3 via ebuild src_prepare() so bump never duplicates Portage control flow.
     new_eb_text = bump_ebuild_copyright_year(
         re.sub(r'^K_GENPATCHES_VER="[^"]+"', f'K_GENPATCHES_VER="{gp_ver}"', eb_text, count=1, flags=re.M)
     )
@@ -309,34 +277,9 @@ def bump_cachyos(ctx: BumpContext) -> None:
     (gp_base, gp_base_dl), (gp_extras, gp_extras_dl) = _download_genpatches(series, gp_ver, ctx.work)
     patch_dls = {dname: download_file(url, ctx.work / dname) for dname, url in cachy_patches}
 
-    for sched in ("bore", "prjc"):
-        tdir = ctx.work / f"cachy_test_{sched}"
-        tdir.mkdir(parents=True, exist_ok=True)
-        for tar in (src_dl, gp_base_dl, gp_extras_dl):
-            run(["tar", "-xf", str(tar), "-C", str(tdir)])
-        kdir = tdir / cachy_src
-        if not kdir.is_dir():
-            raise BumpError(f"Expected directory {cachy_src} inside {src_dist}")
-        if not list(tdir.glob(f"10*linux-{new_pv}.patch")):
-            raise BumpError(f"genpatches-{series}-{gp_ver} is missing linux-{new_pv}.patch")
-        for p in sorted(tdir.glob("10*linux*patch")):
-            p.unlink()
-        for p in sorted(tdir.glob("*.patch")):
-            run(["patch", "-p1", "-s", "--no-backup-if-mismatch", "-i", str(p)], cwd=kdir)
-
-        order = [
-            f"{ctx.spec.pn}-{new_pv}-0001-{sched}-cachy.patch",
-            f"{ctx.spec.pn}-{new_pv}-0001-acpi-call.patch",
-            f"{ctx.spec.pn}-{new_pv}-0001-aufs.patch",
-            f"{ctx.spec.pn}-{new_pv}-0001-handheld.patch",
-        ]
-        if sched == "bore":
-            order.append(f"{ctx.spec.pn}-{new_pv}-0001-rt-i915.patch")
-        order.append(f"{ctx.spec.pn}-{new_pv}-dkms-clang.patch")
-        for dname in order:
-            run(["patch", "-p1", "-s", "--no-backup-if-mismatch", "-i", str(patch_dls[dname])], cwd=kdir)
-        shutil.rmtree(tdir)
-
+    # Patch application across all scheduler USE sets (bore/prjc) and Kconfig verification
+    # run inside real Gentoo stage3 via ebuild src_prepare(); if a patch conflicts, stage3
+    # captures *.rej + hot-scene with the bumped ebuild & Manifest already on disk for AI repair.
     new_text = re.sub(r'^K_GENPATCHES_VER="[^"]+"', f'K_GENPATCHES_VER="{gp_ver}"', old_text, count=1, flags=re.M)
     new_text = re.sub(r'^CACHYOS_RELEASE="[^"]+"', f'CACHYOS_RELEASE="{new_rel}"', new_text, count=1, flags=re.M)
     new_text = bump_ebuild_copyright_year(new_text)

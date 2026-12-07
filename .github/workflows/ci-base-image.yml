@@ -1,0 +1,140 @@
+name: CI Base Image
+
+on:
+  schedule:
+    # Daily rebuild at 02:00 UTC so Gentoo stage3, pkgcheck, git, ccache, sccache, and merry stay fresh
+    - cron: "0 2 * * *"
+  push:
+    branches: [ main, master ]
+    paths:
+      - ".github/docker/**"
+      - ".github/workflows/ci-base-image.yml"
+  workflow_dispatch:
+    inputs:
+      merry_version:
+        description: "Optional Merry release tag (empty = latest)"
+        required: false
+        default: ""
+      sccache_version:
+        description: "Optional sccache release tag (empty = latest)"
+        required: false
+        default: ""
+
+# Strict minimal permissions: never runs on pull_request; GITHUB_TOKEN is ONLY used by
+# docker/login-action on the runner host and NEVER passed into docker build.
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ci-base-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & audit (${{ matrix.arch }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    outputs:
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+      day: ${{ steps.meta.outputs.day }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compute lowercase GHCR image name
+        id: meta
+        run: |
+          set -euo pipefail
+          REPO_LC="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image_repo=ghcr.io/${REPO_LC}-ci-base" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build zero-secret image locally for pre-push audit (context isolated to .github/docker)
+        uses: docker/build-push-action@v6
+        with:
+          context: .github/docker
+          file: .github/docker/Dockerfile.ci-base
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          tags: ci-base-audit:${{ matrix.arch }}
+          build-args: |
+            MERRY_VERSION=${{ inputs.merry_version || '' }}
+            SCCACHE_VERSION=${{ inputs.sccache_version || '' }}
+
+      - name: Pre-push image secret & tool hygiene audit
+        run: bash .github/docker/audit-ci-base.sh "ci-base-audit:${{ matrix.arch }}"
+
+      - name: Log in to GitHub Container Registry (host-only, post-audit)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push audited per-arch image & record digest
+        id: push
+        run: |
+          set -euo pipefail
+          ARCH="${{ matrix.arch }}"
+          TAG="${{ steps.meta.outputs.image_repo }}:arch-${GITHUB_SHA}-${ARCH}"
+          docker tag "ci-base-audit:${ARCH}" "$TAG"
+          docker push "$TAG"
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "$TAG" | awk -F'@' '{print $2}')"
+          [ -n "$DIGEST" ]
+          mkdir -p "${{ runner.temp }}/digests"
+          printf '%s\n' "$DIGEST" > "${{ runner.temp }}/digests/${ARCH}.digest"
+          echo "Pushed ${TAG} (${DIGEST})"
+
+      - name: Upload per-arch digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-base-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}.digest
+          retention-days: 1
+
+  publish-manifest:
+    name: Publish multi-arch manifest (amd64 + arm64)
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download per-arch digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ci-base-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Assemble and push multi-arch manifest list
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="${{ needs.build.outputs.image_repo }}"
+          DAY="${{ needs.build.outputs.day }}"
+          AMD64_DIGEST="$(tr -d '[:space:]' < "${{ runner.temp }}/digests/amd64.digest")"
+          ARM64_DIGEST="$(tr -d '[:space:]' < "${{ runner.temp }}/digests/arm64.digest")"
+          docker buildx imagetools create \
+            -t "${IMAGE_REPO}:latest" \
+            -t "${IMAGE_REPO}:${DAY}" \
+            "${IMAGE_REPO}@${AMD64_DIGEST}" \
+            "${IMAGE_REPO}@${ARM64_DIGEST}"
+          docker buildx imagetools inspect "${IMAGE_REPO}:latest"

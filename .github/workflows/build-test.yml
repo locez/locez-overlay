@@ -191,6 +191,7 @@ jobs:
         if: failure()
         run: |
           LOG_ARGS=()
+          [ -f "${{ runner.temp }}/build-logs/patch-rejects.log" ] && LOG_ARGS+=(--log "patch_rejects=${{ runner.temp }}/build-logs/patch-rejects.log")
           [ -f "${{ runner.temp }}/build-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/build-logs/console.log")
           [ -f "${{ runner.temp }}/build-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/build-logs/build.log")
           [ -f "${{ runner.temp }}/build-logs/emerge-fetch.log" ] && LOG_ARGS+=(--log "emerge_fetch=${{ runner.temp }}/build-logs/emerge-fetch.log")

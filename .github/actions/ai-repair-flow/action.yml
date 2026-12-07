@@ -1,86 +1,64 @@
 name: "Guarded AI Repair & Draft PR Flow"
-description: "Policy-gated, closed-loop containerized Merry (or custom AI CLI) repair inside Gentoo stage3 with local cache reuse, 2-round clean pkgcheck + stage3 feedback verification, strict credential & mount isolation, and Draft-PR-only delivery"
+description: "Thin process-isolated GitHub Actions wrapper delegating closed-loop AI repair & verification to engine/pipeline.py"
 
 inputs:
   package:
-    description: "Package atom (category/name)"
     required: true
   context-file:
-    description: "Path to FailureContext JSON"
     required: true
   branch:
-    description: "Target git branch for the AI Draft PR"
     required: true
   commit-message:
-    description: "Commit message for the AI repair commit"
     required: true
   pr-title:
-    description: "Draft PR title"
     required: true
   pr-body:
-    description: "Draft PR body markdown"
     required: true
   notify-title:
-    description: "Notification title for ai_draft_pr event"
     required: true
   trigger:
-    description: "Originating CI trigger name (autobump|autobump-arm64|python-compat|weekly-live|weekly-health|manual)"
     required: false
     default: ""
   stage:
-    description: "Failed CI stage (bump|pkgcheck|build-test|arm64-build-test|weekly-live|weekly-health|...)"
     required: false
     default: ""
   notify-action:
-    description: "Result action from GitHub failure issue upsert (created|updated|deduped)"
     required: false
     default: ""
   python-target:
-    description: "Optional PYTHON_TARGETS impl to validate"
     required: false
     default: ""
   live:
-    description: "Verify 9999 live ebuild"
     required: false
     default: "false"
   distdir:
-    description: "Optional pre-fetched distfiles directory"
     required: false
     default: ""
   failure-image:
-    description: "Optional committed Docker snapshot of the failed stage3 build container (hot scene)"
     required: false
     default: ""
   tree-dir:
-    description: "Optional already-restored Gentoo Portage tree cache directory"
     required: false
     default: ""
   binpkg-dir:
-    description: "Optional already-restored CI binpkg cache directory"
     required: false
     default: ""
   log-dir:
-    description: "Directory for AI verification stage3 build logs"
     required: false
     default: "/tmp/ai-build-logs"
   issue-number:
-    description: "Optional GitHub Issue or PR number to comment with Draft PR URL or AI decision"
     required: false
     default: ""
   is-pr:
-    description: "True when iterating on an existing same-repo PR branch (keeps PR title/body intact)"
     required: false
     default: "false"
   force:
-    description: "Bypass [ai_repair].enabled=false & auto-trigger/dedup gates (true for manual /ai-fix)"
     required: false
     default: "false"
   strict:
-    description: "Fail the action if AI repair or verification fails (true for manual /ai-fix, false for best-effort CI)"
     required: false
     default: "false"
   merry-version:
-    description: "Optional Merry release tag (e.g. v0.1.0); empty downloads latest static musl binary"
     required: false
     default: ""
   merry-model:
@@ -117,37 +95,34 @@ inputs:
     required: false
     default: ""
   ai-repair-cmd:
-    description: "Optional custom host AI repair command template override"
     required: false
     default: ""
   ai-repair-api-key:
-    description: "Optional fallback API key for custom AI CLI or Merry"
     required: false
     default: ""
   github-token:
-    description: "GitHub token used ONLY after AI exits for Draft PR & notifications (never passed to AI)"
     required: true
   telegram-bot-token:
-    description: "Optional Telegram bot token (never passed to AI)"
     required: false
     default: ""
   telegram-chat-id:
-    description: "Optional Telegram chat ID (never passed to AI)"
     required: false
     default: ""
 
 outputs:
   status:
-    description: "Final AI repair outcome (disabled|patched|no_changes|failed|timeout)"
-    value: ${{ steps.final_state.outputs.status }}
+    value: ${{ steps.publish.outputs.status }}
   pr-url:
-    description: "Opened Draft PR URL (empty if verification did not pass)"
-    value: ${{ steps.draft_pr.outputs.pr_url }}
+    value: ${{ steps.publish.outputs.pr_url }}
+  pr-num:
+    value: ${{ steps.publish.outputs.pr_num }}
+  infra-error:
+    value: ${{ steps.publish.outputs.infra_error }}
 
 runs:
   using: "composite"
   steps:
-    - name: Evaluate AI repair policy, trigger, stage & dedup gate
+    - name: Evaluate AI repair policy, preflight & dedup gate
       id: gate
       shell: bash
       env:
@@ -159,116 +134,51 @@ runs:
         AI_REPAIR_API_KEY: ${{ inputs.ai-repair-api-key }}
       run: |
         set -euo pipefail
-        GATE_ARGS=(
+        ARGS=(
           ai-repair-gate
           --pkg "${{ inputs.package }}"
           --trigger "${{ inputs.trigger }}"
           --stage "${{ inputs.stage }}"
           --notify-action "${{ inputs.notify-action }}"
           --existing-pr-branch "${{ inputs.is-pr == 'true' && '' || inputs.branch }}"
+          --context-file "${{ inputs.context-file }}"
           --result-file "${{ runner.temp }}/ai-gate.json"
         )
-        [ "${{ inputs.force }}" = "true" ] && GATE_ARGS+=(--force)
-        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${GATE_ARGS[@]}"
+        [ "${{ inputs.force }}" = "true" ] && ARGS+=(--force)
+        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${ARGS[@]}"
+        echo "should_run=$(jq -r '.should_run' "${{ runner.temp }}/ai-gate.json")" >> "$GITHUB_OUTPUT"
+        echo "use_merry_container=$(jq -r '.use_merry_container' "${{ runner.temp }}/ai-gate.json")" >> "$GITHUB_OUTPUT"
+        echo "max_verify_rounds=$(jq -r '.max_verify_rounds' "${{ runner.temp }}/ai-gate.json")" >> "$GITHUB_OUTPUT"
+        echo "slug=$(jq -r '.slug' "${{ runner.temp }}/ai-gate.json")" >> "$GITHUB_OUTPUT"
 
-        SHOULD_RUN=$(jq -r '.should_run' "${{ runner.temp }}/ai-gate.json")
-        USE_MERRY=$(jq -r '.use_merry_container' "${{ runner.temp }}/ai-gate.json")
-        MAX_ROUNDS=$(jq -r '.max_verify_rounds' "${{ runner.temp }}/ai-gate.json")
-        STAGE3=$(jq -r '.stage3_image' "${{ runner.temp }}/ai-gate.json")
-        SLUG=$(jq -r '.slug' "${{ runner.temp }}/ai-gate.json")
-        REASON=$(jq -r '.reason' "${{ runner.temp }}/ai-gate.json")
-
-        echo "Gate decision: should_run=${SHOULD_RUN}, use_merry=${USE_MERRY}, max_rounds=${MAX_ROUNDS} (${REASON})"
-        echo "should_run=${SHOULD_RUN}" >> "$GITHUB_OUTPUT"
-        echo "use_merry_container=${USE_MERRY}" >> "$GITHUB_OUTPUT"
-        echo "max_verify_rounds=${MAX_ROUNDS}" >> "$GITHUB_OUTPUT"
-        echo "stage3_image=${STAGE3}" >> "$GITHUB_OUTPUT"
-        echo "slug=${SLUG}" >> "$GITHUB_OUTPUT"
-
-    - name: Prepare static Merry binary for stage3 container (reuse local cache when available)
-      id: merry_bin
+    - name: Resolve cache layout for AI repair
+      id: cache_keys
       if: steps.gate.outputs.should_run == 'true' && steps.gate.outputs.use_merry_container == 'true'
       shell: bash
       run: |
         set -euo pipefail
-        DAY="$(date -u +%Y-%m-%d)"
-        ARCH="${RUNNER_ARCH:-$(uname -m)}"
-        REQ_VER="${{ inputs.merry-version }}"
-        STAMP_VAL="${REQ_VER:-latest-${DAY}}-${ARCH}"
-        LOCAL_TOOLS="${GENTOO_CI_CACHE_DIR:-/work/gentoo-ci-cache}/tools"
-        if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -d "$LOCAL_TOOLS" ] && [ -w "$LOCAL_TOOLS" ]; then
-          CACHED_BIN="${LOCAL_TOOLS}/merry"
-          CACHED_STAMP="${LOCAL_TOOLS}/.merry-version"
-          if [ -x "$CACHED_BIN" ] && [ "$(cat "$CACHED_STAMP" 2>/dev/null || true)" = "$STAMP_VAL" ]; then
-            echo "Reusing cached Merry binary at ${CACHED_BIN} (${STAMP_VAL})"
-            echo "path=${CACHED_BIN}" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          TMP_DIR="$(mktemp -d "${{ runner.temp }}/merry-dl.XXXXXX")"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh \
-            | MERRY_INSTALL_DIR="$TMP_DIR" MERRY_VERSION="$REQ_VER" sh
-          install -m 0755 "${TMP_DIR}/merry" "${CACHED_BIN}.tmp.$$"
-          mv -f "${CACHED_BIN}.tmp.$$" "$CACHED_BIN"
-          printf '%s\n' "$STAMP_VAL" > "$CACHED_STAMP" || true
-          echo "path=${CACHED_BIN}" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        MERRY_DIR="${{ runner.temp }}/merry-bin"
-        mkdir -p "$MERRY_DIR"
-        curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh \
-          | MERRY_INSTALL_DIR="$MERRY_DIR" MERRY_VERSION="$REQ_VER" sh
-        echo "path=${MERRY_DIR}/merry" >> "$GITHUB_OUTPUT"
+        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py ci-cache-keys \
+          --pkg "${{ inputs.package }}" \
+          --python-target "${{ inputs.python-target }}" \
+          --tree-dir "${{ inputs.tree-dir }}" \
+          --binpkg-dir "${{ inputs.binpkg-dir }}" \
+          --result-file "${{ runner.temp }}/ai-cache-keys.json" >/dev/null
+        jq -r 'to_entries[] | "\(.key)=\(.value)"' "${{ runner.temp }}/ai-cache-keys.json" >> "$GITHUB_OUTPUT"
 
-    - name: Resolve Gentoo Portage tree & binpkg caches for cold repair scene
-      id: cold_cache
-      if: steps.gate.outputs.should_run == 'true' && steps.gate.outputs.use_merry_container == 'true'
-      shell: bash
-      run: |
-        set -euo pipefail
-        DAY="$(date -u +%Y-%m-%d)"
-        TREE_DIR="${{ inputs.tree-dir }}"
-        BINPKG_DIR="${{ inputs.binpkg-dir }}"
-        NEEDS_ACTIONS_TREE="false"
-        LOCAL_BASE="${GENTOO_CI_CACHE_DIR:-/work/gentoo-ci-cache}"
-
-        if [ -z "$TREE_DIR" ]; then
-          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -d "${LOCAL_BASE}/gentoo-tree/metadata" ]; then
-            TREE_DIR="${LOCAL_BASE}/gentoo-tree"
-            echo "Reusing local self-hosted Portage tree cache at ${TREE_DIR}"
-          else
-            TREE_DIR="${{ runner.temp }}/ai-gentoo-tree"
-            mkdir -p "$TREE_DIR"
-            NEEDS_ACTIONS_TREE="true"
-          fi
-        fi
-
-        if [ -z "$BINPKG_DIR" ] && [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -d "${LOCAL_BASE}/binpkgs" ]; then
-          BINPKG_DIR="${LOCAL_BASE}/binpkgs"
-          echo "Reusing local self-hosted binpkg cache at ${BINPKG_DIR}"
-        fi
-
-        echo "tree_dir=${TREE_DIR}" >> "$GITHUB_OUTPUT"
-        echo "binpkg_dir=${BINPKG_DIR}" >> "$GITHUB_OUTPUT"
-        echo "needs_actions_tree=${NEEDS_ACTIONS_TREE}" >> "$GITHUB_OUTPUT"
-        echo "tree_key=gentoo-tree-v1-${DAY}" >> "$GITHUB_OUTPUT"
-
-    - name: Restore daily Gentoo Portage tree cache for cold repair scene
-      if: steps.gate.outputs.should_run == 'true' && steps.gate.outputs.use_merry_container == 'true' && steps.cold_cache.outputs.needs_actions_tree == 'true'
+    - name: Restore daily Portage tree cache (ephemeral runners when tree is not yet populated)
+      if: steps.gate.outputs.should_run == 'true' && steps.gate.outputs.use_merry_container == 'true' && steps.cache_keys.outputs.cache_mode == 'actions' && steps.cache_keys.outputs.tree_ready != 'true'
       continue-on-error: true
       uses: actions/cache/restore@v6
       with:
-        path: ${{ steps.cold_cache.outputs.tree_dir }}
-        key: ${{ steps.cold_cache.outputs.tree_key }}
+        path: ${{ steps.cache_keys.outputs.tree_dir }}
+        key: ${{ steps.cache_keys.outputs.tree_key }}
 
-    # ── Round 1: Initial AI Repair + Clean Verification ───────────────────────
-    - name: Round 1 — Run guarded AI repair (isolated inside Gentoo stage3 container)
-      id: ai_run_1
+    # Process-level secret isolation: ONLY AI/Merry env vars here — ZERO GH_TOKEN / TELEGRAM_*
+    - name: Run closed-loop AI repair & clean verification pipeline
+      id: run_pipeline
       if: steps.gate.outputs.should_run == 'true'
       shell: bash
-      continue-on-error: true
       env:
-        # Strictly pass ONLY AI / Merry variables — never pass GH_TOKEN, GITHUB_TOKEN, or Telegram secrets
         AI_REPAIR_CMD: ${{ inputs.ai-repair-cmd }}
         AI_REPAIR_API_KEY: ${{ inputs.ai-repair-api-key }}
         MERRY_MODEL: ${{ inputs.merry-model }}
@@ -282,207 +192,27 @@ runs:
         MERRY_PROVIDER_PROTOCOL: ${{ inputs.merry-provider-protocol }}
         MERRY_ANTHROPIC_API_VERSION: ${{ inputs.merry-anthropic-api-version }}
         MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS: ${{ inputs.merry-anthropic-max-output-tokens }}
-      run: |
-        set +e
-        mkdir -p "${{ inputs.log-dir }}"
-        ARGS=(
-          ai-repair
-          --context "${{ inputs.context-file }}"
-          --force
-          --trace-out "${{ inputs.log-dir }}/ai-trace-round1.log"
-          --result-file "${{ runner.temp }}/ai-result.json"
-        )
-        if [ "${{ steps.gate.outputs.use_merry_container }}" = "true" ]; then
-          if [ -n "${{ inputs.failure-image }}" ]; then
-            ARGS+=(--container-image "${{ inputs.failure-image }}" --hot-scene)
-          else
-            ARGS+=(--container-image "${{ steps.gate.outputs.stage3_image }}")
-          fi
-          ARGS+=(--merry-bin "${{ steps.merry_bin.outputs.path }}")
-          TREE_DIR="${{ steps.cold_cache.outputs.tree_dir }}"
-          BINPKG_DIR="${{ steps.cold_cache.outputs.binpkg_dir }}"
-          [ -n "$TREE_DIR" ] && [ -d "$TREE_DIR" ] && ARGS+=(--tree-dir "$TREE_DIR")
-          [ -n "$BINPKG_DIR" ] && [ -d "$BINPKG_DIR" ] && ARGS+=(--binpkg-dir "$BINPKG_DIR")
-          [ -n "${{ inputs.distdir }}" ] && [ -d "${{ inputs.distdir }}" ] && ARGS+=(--distdir "${{ inputs.distdir }}")
-        fi
-
-        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${ARGS[@]}"
-        RC=$?
-        set -e
-
-        STATUS=$(jq -r '.status // "failed"' "${{ runner.temp }}/ai-result.json" 2>/dev/null || echo "failed")
-        echo "status=$STATUS" >> "$GITHUB_OUTPUT"
-        if [ "${{ inputs.strict }}" = "true" ] && [ "$RC" -ne 0 ]; then
-          exit "$RC"
-        fi
-
-    - name: Cleanup initial failed stage3 snapshot image
-      if: always() && inputs.failure-image != ''
-      shell: bash
-      run: docker rmi -f "${{ inputs.failure-image }}" >/dev/null 2>&1 || true
-
-    - name: Round 1 — Verify AI patch with pkgcheck (arch-aware, captures exact output)
-      id: ai_pkgcheck_1
-      if: steps.ai_run_1.outputs.status == 'patched'
-      continue-on-error: true
-      shell: bash
-      run: |
-        bash "${{ github.action_path }}/run-pkgcheck.sh" \
-          "${{ inputs.package }}" \
-          "${{ inputs.log-dir }}/round1-pkgcheck.log" \
-          "${{ steps.cold_cache.outputs.tree_dir }}" \
-          "${{ steps.gate.outputs.stage3_image }}"
-
-    - name: Round 1 — Verify AI patch in clean Gentoo stage3
-      id: ai_build_1
-      if: steps.ai_run_1.outputs.status == 'patched' && steps.ai_pkgcheck_1.outcome == 'success'
-      continue-on-error: true
-      uses: ./.github/actions/gentoo-build-test
-      with:
-        package: ${{ inputs.package }}
-        live: ${{ inputs.live }}
-        python-target: ${{ inputs.python-target }}
-        log-dir: ${{ inputs.log-dir }}/round1
-        distdir: ${{ inputs.distdir }}
-        save-failure-image: ai-repair-r1-${{ steps.gate.outputs.slug }}
-
-    # ── Round 2: Closed-Loop Verification Feedback Retry ──────────────────────
-    - name: Round 2 — Enrich FailureContext with clean-verification feedback
-      id: enrich_2
-      if: >
-        fromJSON(steps.gate.outputs.max_verify_rounds) >= 2 &&
-        steps.ai_run_1.outputs.status == 'patched' &&
-        (steps.ai_pkgcheck_1.outcome != 'success' || steps.ai_build_1.outcome != 'success')
-      shell: bash
       run: |
         set -euo pipefail
-        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py enrich-context \
-          --context "${{ inputs.context-file }}" \
-          --round 2 \
-          --pkgcheck-outcome "${{ steps.ai_pkgcheck_1.outcome }}" \
-          --stage3-outcome "${{ steps.ai_build_1.outcome }}" \
-          --pkgcheck-log "${{ inputs.log-dir }}/round1-pkgcheck.log" \
-          --build-log "${{ inputs.log-dir }}/round1/build.log" \
-          --console-log "${{ inputs.log-dir }}/round1/console.log"
-        echo "triggered=true" >> "$GITHUB_OUTPUT"
-
-    - name: Round 2 — Run feedback-guided AI repair
-      id: ai_run_2
-      if: steps.enrich_2.outputs.triggered == 'true'
-      shell: bash
-      continue-on-error: true
-      env:
-        # Strictly pass ONLY AI / Merry variables — never pass GH_TOKEN, GITHUB_TOKEN, or Telegram secrets
-        AI_REPAIR_CMD: ${{ inputs.ai-repair-cmd }}
-        AI_REPAIR_API_KEY: ${{ inputs.ai-repair-api-key }}
-        MERRY_MODEL: ${{ inputs.merry-model }}
-        MERRY_REASONING_EFFORT: ${{ inputs.merry-reasoning-effort }}
-        MERRY_SERVICE_TIER: ${{ inputs.merry-service-tier }}
-        MERRY_CONTEXT_WINDOW_TOKENS: ${{ inputs.merry-context-window-tokens }}
-        MERRY_PROVIDER: ${{ inputs.merry-provider }}
-        MERRY_API_KEY: ${{ inputs.merry-api-key }}
-        MERRY_BASE_URL: ${{ inputs.merry-base-url }}
-        MERRY_PROVIDER_TYPE: ${{ inputs.merry-provider-type }}
-        MERRY_PROVIDER_PROTOCOL: ${{ inputs.merry-provider-protocol }}
-        MERRY_ANTHROPIC_API_VERSION: ${{ inputs.merry-anthropic-api-version }}
-        MERRY_ANTHROPIC_MAX_OUTPUT_TOKENS: ${{ inputs.merry-anthropic-max-output-tokens }}
-      run: |
-        set +e
         ARGS=(
-          ai-repair
+          ci-repair-run
+          --pkg "${{ inputs.package }}"
           --context "${{ inputs.context-file }}"
-          --force
-          --trace-out "${{ inputs.log-dir }}/ai-trace-round2.log"
-          --result-file "${{ runner.temp }}/ai-result.json"
+          --log-dir "${{ inputs.log-dir }}"
+          --max-verify-rounds "${{ steps.gate.outputs.max_verify_rounds }}"
+          --failure-image "${{ inputs.failure-image }}"
+          --python-target "${{ inputs.python-target }}"
+          --tree-dir "${{ steps.cache_keys.outputs.tree_dir }}"
+          --binpkg-dir "${{ steps.cache_keys.outputs.binpkg_dir }}"
+          --distdir "${{ inputs.distdir }}"
+          --merry-version "${{ inputs.merry-version }}"
+          --result-file "${{ runner.temp }}/ai-pipeline-result.json"
         )
-        if [ "${{ steps.gate.outputs.use_merry_container }}" = "true" ]; then
-          if [ -n "${{ steps.ai_build_1.outputs.failure-image }}" ]; then
-            ARGS+=(--container-image "${{ steps.ai_build_1.outputs.failure-image }}" --hot-scene)
-          else
-            ARGS+=(--container-image "${{ steps.gate.outputs.stage3_image }}")
-          fi
-          ARGS+=(--merry-bin "${{ steps.merry_bin.outputs.path }}")
-          TREE_DIR="${{ steps.cold_cache.outputs.tree_dir }}"
-          BINPKG_DIR="${{ steps.cold_cache.outputs.binpkg_dir }}"
-          [ -n "$TREE_DIR" ] && [ -d "$TREE_DIR" ] && ARGS+=(--tree-dir "$TREE_DIR")
-          [ -n "$BINPKG_DIR" ] && [ -d "$BINPKG_DIR" ] && ARGS+=(--binpkg-dir "$BINPKG_DIR")
-          [ -n "${{ inputs.distdir }}" ] && [ -d "${{ inputs.distdir }}" ] && ARGS+=(--distdir "${{ inputs.distdir }}")
-        fi
-
+        [ "${{ steps.gate.outputs.use_merry_container }}" = "true" ] && ARGS+=(--use-merry-container)
+        [ "${{ inputs.live }}" = "true" ] && ARGS+=(--live)
         PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${ARGS[@]}"
-        RC=$?
-        set -e
 
-        STATUS=$(jq -r '.status // "failed"' "${{ runner.temp }}/ai-result.json" 2>/dev/null || echo "failed")
-        echo "status=$STATUS" >> "$GITHUB_OUTPUT"
-        if [ "${{ inputs.strict }}" = "true" ] && [ "$RC" -ne 0 ]; then
-          exit "$RC"
-        fi
-
-    - name: Cleanup Round 1 failure snapshot image
-      if: always() && steps.ai_build_1.outputs.failure-image != ''
-      shell: bash
-      run: docker rmi -f "${{ steps.ai_build_1.outputs.failure-image }}" >/dev/null 2>&1 || true
-
-    - name: Round 2 — Verify updated AI patch with pkgcheck (arch-aware)
-      id: ai_pkgcheck_2
-      if: steps.ai_run_2.outputs.status == 'patched'
-      continue-on-error: true
-      shell: bash
-      run: |
-        bash "${{ github.action_path }}/run-pkgcheck.sh" \
-          "${{ inputs.package }}" \
-          "${{ inputs.log-dir }}/round2-pkgcheck.log" \
-          "${{ steps.cold_cache.outputs.tree_dir }}" \
-          "${{ steps.gate.outputs.stage3_image }}"
-
-    - name: Round 2 — Verify updated AI patch in clean Gentoo stage3
-      id: ai_build_2
-      if: steps.ai_run_2.outputs.status == 'patched' && steps.ai_pkgcheck_2.outcome == 'success'
-      continue-on-error: true
-      uses: ./.github/actions/gentoo-build-test
-      with:
-        package: ${{ inputs.package }}
-        live: ${{ inputs.live }}
-        python-target: ${{ inputs.python-target }}
-        log-dir: ${{ inputs.log-dir }}/round2
-        distdir: ${{ inputs.distdir }}
-
-    - name: Summarize final AI repair & clean verification state
-      id: final_state
-      if: always()
-      shell: bash
-      run: |
-        if [ "${{ steps.gate.outputs.should_run }}" != "true" ]; then
-          echo "status=disabled" >> "$GITHUB_OUTPUT"
-          echo "verified=false" >> "$GITHUB_OUTPUT"
-          echo "pkgcheck_outcome=skipped" >> "$GITHUB_OUTPUT"
-          echo "stage3_outcome=skipped" >> "$GITHUB_OUTPUT"
-          echo "rounds=0" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        if [ "${{ steps.enrich_2.outputs.triggered }}" = "true" ]; then
-          STATUS="${{ steps.ai_run_2.outputs.status }}"
-          PKGC="${{ steps.ai_pkgcheck_2.outcome }}"
-          S3="${{ steps.ai_build_2.outcome }}"
-          ROUNDS="2"
-        else
-          STATUS="${{ steps.ai_run_1.outputs.status }}"
-          PKGC="${{ steps.ai_pkgcheck_1.outcome }}"
-          S3="${{ steps.ai_build_1.outcome }}"
-          ROUNDS="1"
-        fi
-        VERIFIED="false"
-        if [ "$STATUS" = "patched" ] && [ "$PKGC" = "success" ] && [ "$S3" = "success" ]; then
-          VERIFIED="true"
-        fi
-        echo "status=${STATUS:-failed}" >> "$GITHUB_OUTPUT"
-        echo "verified=${VERIFIED}" >> "$GITHUB_OUTPUT"
-        echo "pkgcheck_outcome=${PKGC:-skipped}" >> "$GITHUB_OUTPUT"
-        echo "stage3_outcome=${S3:-skipped}" >> "$GITHUB_OUTPUT"
-        echo "rounds=${ROUNDS}" >> "$GITHUB_OUTPUT"
-
-    - name: Upload redacted AI repair logs & trajectory
+    - name: Upload redacted AI repair logs, trajectory & candidate patches
       if: always() && steps.gate.outputs.should_run == 'true'
       uses: actions/upload-artifact@v7
       with:
@@ -491,9 +221,10 @@ runs:
         if-no-files-found: ignore
         retention-days: 7
 
-    - name: Open verified AI Draft PR & notify
-      id: draft_pr
-      if: steps.final_state.outputs.verified == 'true'
+    # Process-level secret isolation: ONLY GH_TOKEN / TELEGRAM_* here — ZERO MERRY_API_KEY
+    - name: Publish verified Draft PR or post structured Issue diagnosis
+      id: publish
+      if: always() && !cancelled()
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
@@ -501,103 +232,41 @@ runs:
         TELEGRAM_CHAT_ID: ${{ inputs.telegram-chat-id }}
         PR_BODY: ${{ inputs.pr-body }}
       run: |
-        set -euo pipefail
+        set +e
         RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-        ARCH_LC=$(echo "${RUNNER_ARCH:-x64}" | tr '[:upper:]' '[:lower:]')
-        printf '%s\n' "$PR_BODY" > "${{ runner.temp }}/ai-pr-body.md"
-        printf '\n- Verified on runner arch: `%s` (rounds used: `%s`)\n' "$ARCH_LC" "${{ steps.final_state.outputs.rounds }}" >> "${{ runner.temp }}/ai-pr-body.md"
-        if [ "${{ inputs.is-pr }}" != "true" ]; then
-          META_LINE=$(PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys; sys.path.insert(0, ".github/autobump"); from engine.notify import format_issue_meta; print(format_issue_meta({"pkg": sys.argv[1], "python_target": sys.argv[2], "live": sys.argv[3] == "true", "arch": sys.argv[4]}))' "${{ inputs.package }}" "${{ inputs.python-target }}" "${{ inputs.live }}" "$ARCH_LC")
-          printf '\n%s\n' "$META_LINE" >> "${{ runner.temp }}/ai-pr-body.md"
-        fi
-
-        PUB_ARGS=(
-          publish-pr
+        ARGS=(
+          ci-repair-publish
           --pkg "${{ inputs.package }}"
+          --gate-file "${{ runner.temp }}/ai-gate.json"
+          --pipeline-file "${{ runner.temp }}/ai-pipeline-result.json"
           --branch "${{ inputs.branch }}"
           --commit-message "${{ inputs.commit-message }}"
           --pr-title "${{ inputs.pr-title }}"
-          --pr-body-file "${{ runner.temp }}/ai-pr-body.md"
-          --include-extra-paths
-          --draft
-          --skip-ci
+          --notify-title "${{ inputs.notify-title }}"
           --run-url "$RUN_URL"
-          --result-file "${{ runner.temp }}/ai-pr-result.json"
+          --python-target "${{ inputs.python-target }}"
+          --issue-number "${{ inputs.issue-number }}"
+          --result-file "${{ runner.temp }}/ai-publish-result.json"
         )
-        [ "${{ inputs.is-pr }}" = "true" ] && PUB_ARGS+=(--keep-pr-metadata)
-        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${PUB_ARGS[@]}"
-
-        PR_URL=$(jq -r '.pr_url // empty' "${{ runner.temp }}/ai-pr-result.json")
-        echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
-        if [ -z "$PR_URL" ]; then
-          exit 0
+        [ "${{ inputs.live }}" = "true" ] && ARGS+=(--live)
+        [ "${{ inputs.is-pr }}" = "true" ] && ARGS+=(--is-pr)
+        [ "${{ inputs.strict }}" = "true" ] && ARGS+=(--strict)
+        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${ARGS[@]}"
+        RC=$?
+        set -e
+        if [ -f "${{ runner.temp }}/ai-publish-result.json" ]; then
+          echo "status=$(jq -r '.status // "failed"' "${{ runner.temp }}/ai-publish-result.json")" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$(jq -r '.pr_url // ""' "${{ runner.temp }}/ai-publish-result.json")" >> "$GITHUB_OUTPUT"
+          echo "pr_num=$(jq -r '.pr_num // ""' "${{ runner.temp }}/ai-publish-result.json")" >> "$GITHUB_OUTPUT"
+          echo "infra_error=$(jq -r '.infra_error // false' "${{ runner.temp }}/ai-publish-result.json")" >> "$GITHUB_OUTPUT"
         fi
+        exit "$RC"
 
-        if [ -n "${{ inputs.issue-number }}" ]; then
-          SUMMARY=$(jq -r '.ai_summary // ""' "${{ runner.temp }}/ai-result.json" 2>/dev/null || true)
-          COMMENT_FILE="${{ runner.temp }}/ai-issue-comment.md"
-          {
-            if [ "${{ inputs.is-pr }}" = "true" ]; then
-              echo "🤖 AI repair updated this PR after passing clean \`pkgcheck\` + Gentoo \`stage3\` (${ARCH_LC}, round ${{ steps.final_state.outputs.rounds }}) verification (${RUN_URL})."
-            else
-              echo "🤖 AI repair passed clean \`pkgcheck\` + Gentoo \`stage3\` (${ARCH_LC}, round ${{ steps.final_state.outputs.rounds }}) verification and opened Draft PR: ${PR_URL}"
-            fi
-            if [ -n "$SUMMARY" ]; then
-              echo ""
-              echo "<details>"
-              echo "<summary>AI Repair Report</summary>"
-              echo ""
-              printf '%s\n' "$SUMMARY"
-              echo ""
-              echo "</details>"
-            fi
-          } > "$COMMENT_FILE"
-          gh issue comment "${{ inputs.issue-number }}" --body-file "$COMMENT_FILE"
-        fi
-
-        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py notify \
-          --event ai_draft_pr \
-          --pkg "${{ inputs.package }}" \
-          --title "${{ inputs.notify-title }}" \
-          --pr-url "$PR_URL" \
-          --run-url "$RUN_URL"
-
-    - name: Comment AI decision / diagnosis back to Issue when no PR was opened
-      if: always() && inputs.issue-number != '' && steps.gate.outputs.should_run == 'true' && steps.draft_pr.outputs.pr_url == ''
+    - name: Reclaim ephemeral cache & dangling Docker layers on self-hosted non-local runners
+      if: always() && steps.cache_keys.outputs.cache_mode == 'actions'
       shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github-token }}
       run: |
-        set -euo pipefail
-        RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-        STATUS="${{ steps.final_state.outputs.status }}"
-        SUMMARY=$(jq -r '.ai_summary // ""' "${{ runner.temp }}/ai-result.json" 2>/dev/null || true)
-        MSG=$(jq -r '.message // ""' "${{ runner.temp }}/ai-result.json" 2>/dev/null || true)
-        COMMENT_FILE="${{ runner.temp }}/ai-decision-comment.md"
-        {
-          if [ "$STATUS" = "no_changes" ]; then
-            echo "🤖 **AI Repair Decision: No Changes Applied**"
-          elif [ "$STATUS" = "patched" ]; then
-            echo "⚠️ **AI Repair Patch Failed Clean Verification after ${{ steps.final_state.outputs.rounds }} round(s)** (\`pkgcheck=${{ steps.final_state.outputs.pkgcheck_outcome }}\`, \`stage3=${{ steps.final_state.outputs.stage3_outcome }}\`)"
-          else
-            echo "⚠️ **AI Repair Did Not Complete** (\`status=${STATUS:-failed}\`)"
-          fi
-          echo ""
-          if [ -n "$SUMMARY" ]; then
-            printf '%s\n' "$SUMMARY"
-          elif [ -n "$MSG" ]; then
-            echo '```text'
-            printf '%s\n' "${MSG:0:1500}"
-            echo '```'
-          fi
-          echo ""
-          echo "---"
-          echo "- Workflow run: ${RUN_URL}"
-          echo "- _If you want me to proceed differently (e.g., apply a specific workaround or target another arch), reply with \`/ai-fix [--arch arm64|x64] <your instructions>\`._"
-        } > "$COMMENT_FILE"
-        gh issue comment "${{ inputs.issue-number }}" --body-file "$COMMENT_FILE"
-
-    - name: Enforce strict mode on verification failure
-      if: inputs.strict == 'true' && (steps.gate.outputs.should_run != 'true' || steps.final_state.outputs.status == 'failed' || steps.final_state.outputs.status == 'timeout' || (steps.final_state.outputs.status == 'patched' && steps.final_state.outputs.verified != 'true'))
-      shell: bash
-      run: exit 1
+        [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ] && exit 0
+        CACHE_ROOT="${{ steps.cache_keys.outputs.cache_root }}"
+        [ -n "$CACHE_ROOT" ] && [ -d "$CACHE_ROOT" ] && { rm -rf "$CACHE_ROOT" 2>/dev/null || sudo -n rm -rf "$CACHE_ROOT" 2>/dev/null || true; }
+        docker image prune -f >/dev/null 2>&1 || true

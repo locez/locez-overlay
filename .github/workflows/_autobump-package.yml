@@ -203,6 +203,7 @@ jobs:
           fi
 
           LOG_ARGS=()
+          [ -f "${{ runner.temp }}/build-logs/patch-rejects.log" ] && LOG_ARGS+=(--log "patch_rejects=${{ runner.temp }}/build-logs/patch-rejects.log")
           [ -f "${{ runner.temp }}/build-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/build-logs/console.log")
           [ -f "${{ runner.temp }}/build-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/build-logs/build.log")
           [ -f "${{ runner.temp }}/build-logs/emerge-fetch.log" ] && LOG_ARGS+=(--log "emerge_fetch=${{ runner.temp }}/build-logs/emerge-fetch.log")
@@ -227,6 +228,7 @@ jobs:
             --target-ver "$NEW_VER" \
             --stage "$STAGE" \
             --arch x64 \
+            --log-file "${{ runner.temp }}/build-logs/patch-rejects.log" \
             --log-file "${{ runner.temp }}/build-logs/build.log" \
             --log-file "${{ runner.temp }}/build-logs/console.log" \
             --run-url "$RUN_URL" \
@@ -357,6 +359,7 @@ jobs:
           SUMMARY="X64 passed (PR ${PR_URL} left open), but ARM64 Gentoo stage3 build/smoke test failed."
 
           LOG_ARGS=()
+          [ -f "${{ runner.temp }}/arm64-build-logs/patch-rejects.log" ] && LOG_ARGS+=(--log "patch_rejects=${{ runner.temp }}/arm64-build-logs/patch-rejects.log")
           [ -f "${{ runner.temp }}/arm64-build-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/arm64-build-logs/console.log")
           [ -f "${{ runner.temp }}/arm64-build-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/arm64-build-logs/build.log")
           [ -f "${{ runner.temp }}/arm64-build-logs/emerge-fetch.log" ] && LOG_ARGS+=(--log "emerge_fetch=${{ runner.temp }}/arm64-build-logs/emerge-fetch.log")
@@ -382,6 +385,7 @@ jobs:
             --target-ver "$NEW_VER" \
             --stage "arm64-build-test" \
             --arch arm64 \
+            --log-file "${{ runner.temp }}/arm64-build-logs/patch-rejects.log" \
             --log-file "${{ runner.temp }}/arm64-build-logs/build.log" \
             --log-file "${{ runner.temp }}/arm64-build-logs/console.log" \
             --run-url "$RUN_URL" \

@@ -259,6 +259,7 @@ jobs:
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           TAIL=$(tail -n 60 "${{ runner.temp }}/live-logs/console.log" 2>/dev/null || echo "Live build failed")
           LOG_ARGS=()
+          [ -f "${{ runner.temp }}/live-logs/patch-rejects.log" ] && LOG_ARGS+=(--log "patch_rejects=${{ runner.temp }}/live-logs/patch-rejects.log")
           [ -f "${{ runner.temp }}/live-logs/console.log" ] && LOG_ARGS+=(--log "console=${{ runner.temp }}/live-logs/console.log")
           [ -f "${{ runner.temp }}/live-logs/build.log" ] && LOG_ARGS+=(--log "portage_build=${{ runner.temp }}/live-logs/build.log")
           [ -f "${{ runner.temp }}/live-logs/emerge-fetch.log" ] && LOG_ARGS+=(--log "emerge_fetch=${{ runner.temp }}/live-logs/emerge-fetch.log")
@@ -283,6 +284,7 @@ jobs:
             --stage "weekly-live" \
             --arch "${{ matrix.arch }}" \
             --live \
+            --log-file "${{ runner.temp }}/live-logs/patch-rejects.log" \
             --log-file "${{ runner.temp }}/live-logs/build.log" \
             --log-file "${{ runner.temp }}/live-logs/console.log" \
             --run-url "$RUN_URL" \

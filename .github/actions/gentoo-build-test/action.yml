@@ -1,5 +1,5 @@
 name: "Gentoo Stage3 Build & Smoke Test"
-description: "Render and execute a Gentoo stage3 build/smoke-test (single package) or full-overlay health check with local X64 /work caches or ephemeral actions/cache"
+description: "Thin GitHub Actions wrapper delegating Gentoo build-test and health-check execution to engine/sandbox.py (GentooSandbox)"
 
 inputs:
   mode:
@@ -35,7 +35,7 @@ inputs:
     required: false
     default: ""
   timeout-minutes:
-    description: "Inner container execution timeout in minutes (fires before GitHub step timeout so cleanup & log sanitization always complete)"
+    description: "Inner container execution timeout in minutes"
     required: false
     default: "60"
 
@@ -53,13 +53,11 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Free runner disk space for large builds
+    - name: Free runner disk space for large builds (github-hosted only)
       if: inputs.mode == 'build-test'
       shell: bash
       run: |
-        if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
-          exit 0
-        fi
+        [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ] && exit 0
         SHOULD_FREE="${{ inputs.free-disk }}"
         if [ "$SHOULD_FREE" = "auto" ]; then
           case "${{ inputs.package }}" in
@@ -69,73 +67,18 @@ runs:
         fi
         if [ "$SHOULD_FREE" = "true" ]; then
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
-          df -h /
         fi
 
-    - name: Prepare Gentoo cache mode, paths & keys
+    - name: Resolve Gentoo cache layout & keys
       id: cache_keys
       shell: bash
       run: |
         set -euo pipefail
-        DAY="$(date -u +%Y-%m-%d)"
-        WEEK="$(date -u +%Y-W%V)"
-        ARCH="${RUNNER_ARCH:-$(uname -m)}"
-        PY_TAG="${{ inputs.python-target }}"
-        [ -z "$PY_TAG" ] && PY_TAG="default"
-        PKG_SLUG="$(echo '${{ inputs.package }}' | tr '/:' '--')"
-        [ -z "$PKG_SLUG" ] && PKG_SLUG="overlay-health"
-
-        # Self-hosted X64 runners with writable /work (or GENTOO_CI_CACHE_DIR) use persistent local caches.
-        # ARM64 runners (e.g. 96G Mac Studio) and GitHub-hosted runners never persist local disk caches.
-        CACHE_MODE="actions"
-        IS_SELF_HOSTED_X64="false"
-        IS_SELF_HOSTED_ARM64="false"
-        if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
-          case "$ARCH" in
-            X64|x86_64)
-              IS_SELF_HOSTED_X64="true"
-              LOCAL_BASE="${GENTOO_CI_CACHE_DIR:-/work/gentoo-ci-cache}"
-              LOCAL_PARENT="$(dirname "$LOCAL_BASE")"
-              if [ -d "$LOCAL_BASE" ] && { [ -w "$LOCAL_BASE" ] || sudo -n test -w "$LOCAL_BASE" 2>/dev/null; }; then
-                CACHE_MODE="local"
-              elif [ -d "$LOCAL_PARENT" ] && [ -w "$LOCAL_PARENT" ]; then
-                mkdir -p "$LOCAL_BASE"
-                CACHE_MODE="local"
-              elif [ -d "$LOCAL_PARENT" ] && sudo -n mkdir -p "$LOCAL_BASE" 2>/dev/null; then
-                sudo -n chown "$(id -u):$(id -g)" "$LOCAL_BASE" 2>/dev/null || true
-                CACHE_MODE="local"
-              fi
-              ;;
-            ARM64|aarch64)
-              IS_SELF_HOSTED_ARM64="true"
-              ;;
-          esac
-        fi
-
-        if [ "$CACHE_MODE" = "local" ]; then
-          CACHE_ROOT="$LOCAL_BASE"
-          for sub in gentoo-tree binpkgs binhost distfiles/git3-src ccache sccache go-build tools; do
-            if [ ! -d "${CACHE_ROOT}/${sub}" ]; then
-              mkdir -p "${CACHE_ROOT}/${sub}" 2>/dev/null || sudo -n mkdir -p "${CACHE_ROOT}/${sub}"
-            fi
-          done
-          echo "Using persistent local X64 cache at ${CACHE_ROOT} (skipping actions/cache)"
-        else
-          CACHE_ROOT="${{ runner.temp }}/gentoo-cache"
-          mkdir -p "${CACHE_ROOT}/gentoo-tree" "${CACHE_ROOT}/binpkgs"
-          echo "Using ephemeral actions/cache at ${CACHE_ROOT} (arch=${ARCH}, env=${RUNNER_ENVIRONMENT:-unknown})"
-        fi
-
-        echo "day=${DAY}" >> "$GITHUB_OUTPUT"
-        echo "cache_mode=${CACHE_MODE}" >> "$GITHUB_OUTPUT"
-        echo "is_self_hosted_x64=${IS_SELF_HOSTED_X64}" >> "$GITHUB_OUTPUT"
-        echo "is_self_hosted_arm64=${IS_SELF_HOSTED_ARM64}" >> "$GITHUB_OUTPUT"
-        echo "cache_root=${CACHE_ROOT}" >> "$GITHUB_OUTPUT"
-        echo "tree_dir=${CACHE_ROOT}/gentoo-tree" >> "$GITHUB_OUTPUT"
-        echo "binpkg_dir=${CACHE_ROOT}/binpkgs" >> "$GITHUB_OUTPUT"
-        echo "tree_key=gentoo-tree-v1-${DAY}" >> "$GITHUB_OUTPUT"
-        echo "binpkg_prefix=gentoo-binpkgs-v2-${ARCH}-${WEEK}-${PY_TAG}-" >> "$GITHUB_OUTPUT"
-        echo "binpkg_save_key=gentoo-binpkgs-v2-${ARCH}-${WEEK}-${PY_TAG}-${PKG_SLUG}-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py ci-cache-keys \
+          --pkg "${{ inputs.package }}" \
+          --python-target "${{ inputs.python-target }}" \
+          --result-file "${{ runner.temp }}/cache-keys.json" >/dev/null
+        jq -r 'to_entries[] | "\(.key)=\(.value)"' "${{ runner.temp }}/cache-keys.json" >> "$GITHUB_OUTPUT"
 
     - name: Restore daily Gentoo Portage tree cache
       if: steps.cache_keys.outputs.cache_mode == 'actions'
@@ -157,327 +100,35 @@ runs:
         restore-keys: |
           ${{ steps.cache_keys.outputs.binpkg_prefix }}
 
-    - name: Bootstrap static sccache binary in local X64 cache
-      if: steps.cache_keys.outputs.cache_mode == 'local' && inputs.mode == 'build-test'
-      shell: bash
-      run: |
-        set -euo pipefail
-        TOOLS_DIR="${{ steps.cache_keys.outputs.cache_root }}/tools"
-        SCCACHE_BIN="${TOOLS_DIR}/sccache"
-        if [ -x "$SCCACHE_BIN" ] && "$SCCACHE_BIN" --version >/dev/null 2>&1; then
-          echo "Reusing cached sccache: $("$SCCACHE_BIN" --version)"
-          exit 0
-        fi
-        set +e
-        (
-          set -euo pipefail
-          TMP_DIR="$(mktemp -d "${{ runner.temp }}/sccache-dl.XXXXXX")"
-          STAGE_BIN="${SCCACHE_BIN}.tmp.$$"
-          trap 'rm -rf "$TMP_DIR"; rm -f "$STAGE_BIN" 2>/dev/null || sudo -n rm -f "$STAGE_BIN" 2>/dev/null || true' EXIT
-          TAG="${GENTOO_CI_SCCACHE_VERSION:-}"
-          if [ -z "$TAG" ]; then
-            TAG="$(curl -fsSL -H 'Accept: application/vnd.github+json' https://api.github.com/repos/mozilla/sccache/releases/latest 2>/dev/null \
-              | python3 -c 'import json, sys; print(json.load(sys.stdin).get("tag_name", ""))' 2>/dev/null || true)"
-          fi
-          if [ -z "$TAG" ]; then
-            TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/mozilla/sccache/releases/latest 2>/dev/null \
-              | sed -n 's#.*/tag/\([^/]*\)$#\1#p' || true)"
-          fi
-          [ -z "$TAG" ] && TAG="v0.10.0"
-          ASSET="sccache-${TAG}-x86_64-unknown-linux-musl.tar.gz"
-          URL="https://github.com/mozilla/sccache/releases/download/${TAG}/${ASSET}"
-          echo "Downloading ${URL}..."
-          curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 -o "${TMP_DIR}/${ASSET}" "$URL"
-          tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
-          EXTRACTED="$(find "$TMP_DIR" -type f -name sccache | head -n1)"
-          [ -n "$EXTRACTED" ]
-          chmod 0755 "$EXTRACTED"
-          "$EXTRACTED" --version
-          install -m 0755 "$EXTRACTED" "$STAGE_BIN" 2>/dev/null \
-            || sudo -n install -m 0755 "$EXTRACTED" "$STAGE_BIN"
-          mv -f "$STAGE_BIN" "$SCCACHE_BIN" 2>/dev/null \
-            || sudo -n mv -f "$STAGE_BIN" "$SCCACHE_BIN"
-          echo "Cached static sccache binary at ${SCCACHE_BIN}"
-        )
-        SCCACHE_RC=$?
-        set -e
-        if [ "$SCCACHE_RC" -ne 0 ]; then
-          echo "::warning::Failed to bootstrap static sccache binary (rc=${SCCACHE_RC}); continuing without Rust sccache."
-        fi
-
-    - name: Render and run Gentoo stage3 container script
+    - name: Run Gentoo sandbox build / health-check
       id: build
       shell: bash
       run: |
-        set -euo pipefail
-        MODE="${{ inputs.mode }}"
-        LOG_DIR="${{ inputs.log-dir }}"
-        DAY="${{ steps.cache_keys.outputs.day }}"
-        CACHE_MODE="${{ steps.cache_keys.outputs.cache_mode }}"
-        IS_SELF_HOSTED_X64="${{ steps.cache_keys.outputs.is_self_hosted_x64 }}"
-        IS_SELF_HOSTED_ARM64="${{ steps.cache_keys.outputs.is_self_hosted_arm64 }}"
-        CACHE_ROOT="${{ steps.cache_keys.outputs.cache_root }}"
-        TREE_DIR="${{ steps.cache_keys.outputs.tree_dir }}"
-        BINPKG_DIR="${{ steps.cache_keys.outputs.binpkg_dir }}"
-        mkdir -p "$LOG_DIR"
-        if [ "$CACHE_MODE" != "local" ]; then
-          mkdir -p "$TREE_DIR" "$BINPKG_DIR"
-        fi
-
-        BEFORE_BINPKGS=0
-        if [ "$MODE" = "build-test" ] && [ "$CACHE_MODE" != "local" ]; then
-          BEFORE_BINPKGS="$(find "$BINPKG_DIR" -name '*.gpkg.tar' 2>/dev/null | wc -l)"
-        fi
-
-        IMAGE="$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py config-info | python3 -c 'import json, sys; print(json.load(sys.stdin)["build"]["stage3_image"])')"
-
-        # Daily stage3 image & Portage tree refresh in local cache mode
-        NEEDS_TREE_SYNC="0"
-        BEFORE_TREE_TS="0"
-        TREE_STAMP="${CACHE_ROOT}/.tree-sync-date"
-        if [ "$CACHE_MODE" = "local" ]; then
-          BEFORE_TREE_TS="$(stat -c %Y "${TREE_DIR}/metadata/timestamp.chk" 2>/dev/null || echo 0)"
-          LAST_SYNC="$(cat "$TREE_STAMP" 2>/dev/null || true)"
-          if [ "$LAST_SYNC" != "$DAY" ] || [ ! -d "${TREE_DIR}/metadata" ]; then
-            NEEDS_TREE_SYNC="1"
-            echo "Daily stage3 & Portage tree refresh (${LAST_SYNC:-never} -> ${DAY})..."
-            docker pull "$IMAGE" || true
-            docker image prune -f >/dev/null 2>&1 || true
-          fi
-        fi
-
-        SCRIPT_PATH="$(mktemp "${{ runner.temp }}/gentoo-${MODE}.XXXXXX.sh")"
-        CNAME="gentoo-${MODE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${RANDOM}"
-        trap 'docker rm -f "$CNAME" >/dev/null 2>&1 || true; rm -f "$SCRIPT_PATH"' EXIT TERM INT
-
-        DOCKER_ENVS=()
-        if [ "$IS_SELF_HOSTED_X64" = "true" ]; then
-          # 16 GiB RAM self-hosted X64: cap make jobs to 4, serialize emerge packages, and throttle mega-RAM C++ builds
-          DOCKER_ENVS+=(
-            -e "CI_MAKE_JOBS=${GENTOO_CI_MAKE_JOBS:-4}"
-            -e "CI_EMERGE_JOBS=${GENTOO_CI_EMERGE_JOBS:-1}"
-            -e "CI_LOAD_AVERAGE=${GENTOO_CI_LOAD_AVERAGE:-4}"
-            -e "CI_HEAVY_MAKE_JOBS=${GENTOO_CI_HEAVY_MAKE_JOBS:-2}"
-          )
-        fi
-        if [ "$NEEDS_TREE_SYNC" = "1" ]; then
-          DOCKER_ENVS+=(-e "CI_FORCE_TREE_SYNC=1")
-        fi
-
-        DOCKER_MOUNTS=(
-          -v "${{ github.workspace }}:/overlay:ro"
-          -v "${SCRIPT_PATH}:/run-gentoo.sh:ro"
-          -v "${TREE_DIR}:/var/db/repos/gentoo"
-        )
-
-        if [ "$MODE" = "health-check" ]; then
-          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-health-script \
-            --overlay-mount /overlay \
-            --log-dir /health-logs \
-            --out "$SCRIPT_PATH"
-          DOCKER_MOUNTS+=(-v "${LOG_DIR}:/health-logs")
-        else
-          LIVE_FLAG=""
-          [ "${{ inputs.live }}" = "true" ] && LIVE_FLAG="--live"
-          PY_ARGS=()
-          [ -n "${{ inputs.python-target }}" ] && PY_ARGS=(--python-target "${{ inputs.python-target }}")
-
-          PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py render-build-script \
-            --pkg "${{ inputs.package }}" \
-            $LIVE_FLAG \
-            "${PY_ARGS[@]}" \
-            --overlay-mount /overlay \
-            --log-dir /build-logs \
-            --out "$SCRIPT_PATH"
-          DOCKER_MOUNTS+=(
-            -v "${LOG_DIR}:/build-logs"
-            -v "${BINPKG_DIR}:/var/cache/binpkgs"
-          )
-
-          if [ "$CACHE_MODE" = "local" ]; then
-            DISTFILES_DIR="${CACHE_ROOT}/distfiles"
-            if [ -n "${{ inputs.distdir }}" ] && [ -d "${{ inputs.distdir }}" ]; then
-              # Mount freshly bumped distfiles read-only; container seeds /var/cache/distfiles as root
-              DOCKER_MOUNTS+=(-v "${{ inputs.distdir }}:/seed-distfiles:ro")
-            fi
-            DOCKER_MOUNTS+=(
-              -v "${CACHE_ROOT}/binhost:/var/cache/binhost"
-              -v "${DISTFILES_DIR}:/var/cache/distfiles"
-              -v "${CACHE_ROOT}/ccache:/var/cache/ccache"
-              -v "${CACHE_ROOT}/go-build:/var/cache/go-build"
-            )
-            DOCKER_ENVS+=(
-              -e "CI_ENABLE_CCACHE=1"
-              -e "CI_CCACHE_MAXSIZE=${GENTOO_CI_CCACHE_SIZE:-50G}"
-              -e "CI_ENABLE_GOCACHE=1"
-            )
-            if [ -x "${CACHE_ROOT}/tools/sccache" ]; then
-              DOCKER_MOUNTS+=(
-                -v "${CACHE_ROOT}/tools/sccache:/usr/local/bin/sccache:ro"
-                -v "${CACHE_ROOT}/sccache:/var/cache/sccache"
-              )
-              DOCKER_ENVS+=(
-                -e "CI_ENABLE_SCCACHE=1"
-                -e "CI_SCCACHE_CACHE_SIZE=${GENTOO_CI_SCCACHE_SIZE:-30G}"
-              )
-            fi
-          elif [ -n "${{ inputs.distdir }}" ] && [ -d "${{ inputs.distdir }}" ]; then
-            DOCKER_MOUNTS+=(-v "${{ inputs.distdir }}:/var/cache/distfiles")
-          fi
-        fi
-
-        SAVE_IMG="${{ inputs.save-failure-image }}"
-        FAILURE_IMG_OUT=""
-        TIMEOUT_MIN="${{ inputs.timeout-minutes }}"
-        TIMEOUT_SEC="$(( ${TIMEOUT_MIN:-60} * 60 ))"
-
         set +e
-        if [ -n "$SAVE_IMG" ] && [ "$MODE" = "build-test" ]; then
-          timeout --signal=TERM --kill-after=30 "$TIMEOUT_SEC" \
-            docker run --name "$CNAME" \
-              "${DOCKER_ENVS[@]}" \
-              "${DOCKER_MOUNTS[@]}" \
-              "$IMAGE" \
-              bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
-          DOCKER_EXIT="${PIPESTATUS[0]}"
-          if [ "$DOCKER_EXIT" -eq 124 ] || [ "$DOCKER_EXIT" -eq 137 ] || [ "$DOCKER_EXIT" -eq 143 ]; then
-            echo "::error::Gentoo stage3 container timed out after ${TIMEOUT_MIN}m; stopping ${CNAME}..."
-            docker stop -t 15 "$CNAME" >/dev/null 2>&1 || true
-          fi
-          if [ "$DOCKER_EXIT" -ne 0 ]; then
-            docker rmi -f "$SAVE_IMG" >/dev/null 2>&1 || true
-            if docker commit "$CNAME" "$SAVE_IMG" >/dev/null 2>&1; then
-              FAILURE_IMG_OUT="$SAVE_IMG"
-              echo "Saved failed stage3 scene image: ${SAVE_IMG}"
-            fi
-          fi
-          docker rm -f "$CNAME" >/dev/null 2>&1 || true
-        else
-          timeout --signal=TERM --kill-after=30 "$TIMEOUT_SEC" \
-            docker run --rm --name "$CNAME" \
-              "${DOCKER_ENVS[@]}" \
-              "${DOCKER_MOUNTS[@]}" \
-              "$IMAGE" \
-              bash /run-gentoo.sh 2>&1 | tee "${LOG_DIR}/console.log"
-          DOCKER_EXIT="${PIPESTATUS[0]}"
-          if [ "$DOCKER_EXIT" -eq 124 ] || [ "$DOCKER_EXIT" -eq 137 ] || [ "$DOCKER_EXIT" -eq 143 ]; then
-            echo "::error::Gentoo stage3 container timed out after ${TIMEOUT_MIN}m; stopping ${CNAME}..."
-            docker stop -t 15 "$CNAME" >/dev/null 2>&1 || true
-            docker rm -f "$CNAME" >/dev/null 2>&1 || true
-          fi
-        fi
+        ARGS=(
+          ci-build
+          --mode "${{ inputs.mode }}"
+          --pkg "${{ inputs.package }}"
+          --python-target "${{ inputs.python-target }}"
+          --log-dir "${{ inputs.log-dir }}"
+          --tree-dir "${{ steps.cache_keys.outputs.tree_dir }}"
+          --binpkg-dir "${{ steps.cache_keys.outputs.binpkg_dir }}"
+          --distdir "${{ inputs.distdir }}"
+          --save-failure-image "${{ inputs.save-failure-image }}"
+          --timeout-minutes "${{ inputs.timeout-minutes }}"
+          --result-file "${{ runner.temp }}/ci-build-result.json"
+        )
+        [ "${{ inputs.live }}" = "true" ] && ARGS+=(--live)
+        [ "${{ steps.restore_tree.outputs.cache-hit }}" = "true" ] && ARGS+=(--tree-cache-hit)
+        PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py "${ARGS[@]}"
+        RC=$?
         set -e
-        echo "failure_image=${FAILURE_IMG_OUT}" >> "$GITHUB_OUTPUT"
-
-        if [ "$CACHE_MODE" = "local" ]; then
-          if [ "$NEEDS_TREE_SYNC" = "1" ] && [ -d "${TREE_DIR}/metadata" ]; then
-            AFTER_TREE_TS="$(stat -c %Y "${TREE_DIR}/metadata/timestamp.chk" 2>/dev/null || echo 0)"
-            if [ "$AFTER_TREE_TS" -gt "$BEFORE_TREE_TS" ] || [ "$DOCKER_EXIT" -eq 0 ]; then
-              printf '%s\n' "$DAY" > "$TREE_STAMP" 2>/dev/null \
-                || printf '%s\n' "$DAY" | sudo -n tee "$TREE_STAMP" >/dev/null 2>&1 || true
-            fi
-          fi
-          echo "save_tree=false" >> "$GITHUB_OUTPUT"
-          echo "save_binpkgs=false" >> "$GITHUB_OUTPUT"
-
-          # Daily eviction pass on persistent local X64 cache (non-fatal)
-          PRUNE_STAMP="${CACHE_ROOT}/.prune-date"
-          if [ "$(cat "$PRUNE_STAMP" 2>/dev/null || true)" != "$DAY" ]; then
-            echo "=== [local-cache] Running daily eviction pass ==="
-            set +e
-            (
-              set -euo pipefail
-              run_prune() {
-                if [ "$(id -u)" -eq 0 ]; then
-                  PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py prune-cache --cache-root "$CACHE_ROOT"
-                elif sudo -n true 2>/dev/null; then
-                  sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py prune-cache --cache-root "$CACHE_ROOT"
-                else
-                  docker run --rm \
-                    -e PYTHONDONTWRITEBYTECODE=1 \
-                    -v "${CACHE_ROOT}:/cache" \
-                    -v "${{ github.workspace }}:/overlay:ro" \
-                    "$IMAGE" \
-                    python3 /overlay/.github/autobump/main.py --repo /overlay prune-cache --cache-root /cache
-                fi
-              }
-              run_and_stamp() {
-                run_prune
-                printf '%s\n' "$DAY" > "$PRUNE_STAMP" 2>/dev/null \
-                  || printf '%s\n' "$DAY" | sudo -n tee "$PRUNE_STAMP" >/dev/null 2>&1 || true
-              }
-              if command -v flock >/dev/null 2>&1 && { exec 9>"${CACHE_ROOT}/.ci-maint.lock"; } 2>/dev/null; then
-                if flock -n 9; then
-                  run_and_stamp
-                else
-                  echo "Skipped prune (lock held by another job)"
-                fi
-              else
-                run_and_stamp
-              fi
-            )
-            PRUNE_RC=$?
-            set -e
-            if [ "$PRUNE_RC" -ne 0 ]; then
-              echo "::warning::Daily local cache eviction encountered an error (rc=${PRUNE_RC}, non-fatal)"
-            fi
-          fi
-        else
-          if [ "${{ steps.restore_tree.outputs.cache-hit }}" != "true" ] && [ -d "${TREE_DIR}/metadata" ]; then
-            echo "save_tree=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "save_tree=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [ "$MODE" = "build-test" ]; then
-            BINPKG_LIMIT_MB=4096
-            [ "$IS_SELF_HOSTED_ARM64" = "true" ] && BINPKG_LIMIT_MB=2048
-            AFTER_BINPKGS="$(find "$BINPKG_DIR" -name '*.gpkg.tar' 2>/dev/null | wc -l)"
-            BINPKG_MB="$(du -sm "$BINPKG_DIR" | awk '{print $1}')"
-            echo "CI binpkg cache: ${BEFORE_BINPKGS} -> ${AFTER_BINPKGS} packages (${BINPKG_MB} MiB / limit ${BINPKG_LIMIT_MB} MiB)"
-            if [ "$AFTER_BINPKGS" -gt "$BEFORE_BINPKGS" ] && [ "$BINPKG_MB" -le "$BINPKG_LIMIT_MB" ]; then
-              echo "save_binpkgs=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "save_binpkgs=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "save_binpkgs=false" >> "$GITHUB_OUTPUT"
-          fi
+        if [ -f "${{ runner.temp }}/ci-build-result.json" ]; then
+          echo "failure_image=$(jq -r '.failure_image // ""' "${{ runner.temp }}/ci-build-result.json")" >> "$GITHUB_OUTPUT"
+          echo "save_tree=$(jq -r '.save_tree // false' "${{ runner.temp }}/ci-build-result.json")" >> "$GITHUB_OUTPUT"
+          echo "save_binpkgs=$(jq -r '.save_binpkgs // false' "${{ runner.temp }}/ci-build-result.json")" >> "$GITHUB_OUTPUT"
         fi
-
-        exit "$DOCKER_EXIT"
-
-    - name: Sanitize Portage log filenames & ownership (even on step timeout)
-      if: always()
-      shell: bash
-      run: |
-        LOG_DIR="${{ inputs.log-dir }}"
-        CACHE_MODE="${{ steps.cache_keys.outputs.cache_mode }}"
-        CACHE_ROOT="${{ steps.cache_keys.outputs.cache_root }}"
-        IMAGE="$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py config-info 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["build"]["stage3_image"])' 2>/dev/null || echo 'docker.io/gentoo/stage3:systemd')"
-
-        if [ "$(id -u)" -ne 0 ]; then
-          if [ "$CACHE_MODE" = "local" ]; then
-            [ -d "$LOG_DIR" ] && {
-              sudo -n chown -R "$(id -u):$(id -g)" "$LOG_DIR" 2>/dev/null \
-                || docker run --rm -v "${LOG_DIR}:/log-fix" "$IMAGE" chown -R "$(id -u):$(id -g)" /log-fix 2>/dev/null \
-                || true
-            }
-          else
-            [ -d "$CACHE_ROOT" ] || [ -d "$LOG_DIR" ] && {
-              sudo -n chown -R "$(id -u):$(id -g)" "$CACHE_ROOT" "$LOG_DIR" 2>/dev/null \
-                || docker run --rm -v "${CACHE_ROOT}:/cache-fix" -v "${LOG_DIR}:/log-fix" "$IMAGE" chown -R "$(id -u):$(id -g)" /cache-fix /log-fix 2>/dev/null \
-                || true
-            }
-          fi
-        fi
-
-        # Sanitize ':' in Portage log filenames so actions/upload-artifact accepts them on all runners
-        if [ -d "$LOG_DIR" ]; then
-          find "$LOG_DIR" -name '*:*' -print0 2>/dev/null | while IFS= read -r -d '' f; do
-            mv -f "$f" "${f//:/_}" 2>/dev/null || true
-          done
-        fi
+        exit "$RC"
 
     - name: Save daily Gentoo Portage tree cache
       if: always() && steps.cache_keys.outputs.cache_mode == 'actions' && steps.build.outputs.save_tree == 'true'
@@ -495,15 +146,11 @@ runs:
         path: ${{ steps.cache_keys.outputs.binpkg_dir }}
         key: ${{ steps.cache_keys.outputs.binpkg_save_key }}
 
-    - name: Reclaim ephemeral cache & dangling Docker images on self-hosted non-local runners
+    - name: Reclaim ephemeral cache on self-hosted non-local runners
       if: always() && steps.cache_keys.outputs.cache_mode == 'actions'
       shell: bash
       run: |
-        if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
-          exit 0
-        fi
+        [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ] && exit 0
         CACHE_ROOT="${{ steps.cache_keys.outputs.cache_root }}"
-        if [ -n "$CACHE_ROOT" ] && [ -d "$CACHE_ROOT" ]; then
-          rm -rf "$CACHE_ROOT" 2>/dev/null || sudo -n rm -rf "$CACHE_ROOT" 2>/dev/null || true
-        fi
+        [ -n "$CACHE_ROOT" ] && [ -d "$CACHE_ROOT" ] && { rm -rf "$CACHE_ROOT" 2>/dev/null || sudo -n rm -rf "$CACHE_ROOT" 2>/dev/null || true; }
         docker image prune -f >/dev/null 2>&1 || true

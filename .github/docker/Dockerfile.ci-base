@@ -1,0 +1,90 @@
+# syntax=docker/dockerfile:1.7
+# Multi-arch (linux/amd64 + linux/arm64) zero-secret Gentoo CI base image.
+# Built strictly from the isolated .github/docker context with NO repository code,
+# NO .git directory, and NO secret build arguments or environment variables.
+
+FROM docker.io/gentoo/stage3:systemd
+
+ARG TARGETARCH
+ARG MERRY_VERSION=""
+ARG SCCACHE_VERSION=""
+
+LABEL org.opencontainers.image.title="gentoo-ci-base" \
+      org.opencontainers.image.description="Pre-baked Gentoo stage3 CI & AI-repair runtime (pkgcheck, git, ccache, sccache, merry)"
+
+RUN set -euxo pipefail; \
+    case "${TARGETARCH}" in \
+      amd64) \
+        GENTOO_ARCH="amd64"; \
+        GENTOO_PROFILE="default/linux/amd64/23.0/desktop/systemd"; \
+        BINHOST_URI="https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64/"; \
+        SCCACHE_TRIPLE="x86_64-unknown-linux-musl"; \
+        ;; \
+      arm64) \
+        GENTOO_ARCH="arm64"; \
+        GENTOO_PROFILE="default/linux/arm64/23.0/desktop/systemd"; \
+        BINHOST_URI="https://distfiles.gentoo.org/releases/arm64/binpackages/23.0/arm64/"; \
+        SCCACHE_TRIPLE="aarch64-unknown-linux-musl"; \
+        ;; \
+      *) \
+        echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; \
+        exit 1; \
+        ;; \
+    esac; \
+    mkdir -p /etc/portage/repos.conf /etc/portage/binrepos.conf /etc/portage/package.use /etc/portage/package.accept_keywords /etc/portage/env /etc/portage/package.env /var/db/repos/gentoo; \
+    printf '[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\nauto-sync = no\n' > /etc/portage/repos.conf/00-gentoo.conf; \
+    printf '[gentoobinhost]\npriority = 1\nsync-uri = %s\nverify-signature = false\n' "${BINHOST_URI}" > /etc/portage/binrepos.conf/gentoobinhost.conf; \
+    emerge-webrsync -q || { sleep 5; emerge-webrsync -q; }; \
+    eselect profile set "${GENTOO_PROFILE}" || eselect profile set --force "${GENTOO_PROFILE}"; \
+    printf 'ACCEPT_LICENSE="*"\nCONFIG_PROTECT="-*"\n' >> /etc/portage/make.conf; \
+    FEATURES="-sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -userfetch -merge-sync -binpkg-request-signature binpkg-ignore-signature -gpg-keepalive -parallel-fetch" \
+      emerge --verbose --quiet-build=y --oneshot --noreplace \
+        --usepkg --getbinpkg --binpkg-changed-deps=y \
+        --autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y \
+        dev-util/pkgcheck dev-vcs/git dev-util/ccache; \
+    # Install public static Merry binary (zero auth required) \
+    curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh \
+      | MERRY_INSTALL_DIR=/usr/local/bin MERRY_VERSION="${MERRY_VERSION}" sh; \
+    chmod 0755 /usr/local/bin/merry; \
+    # Install public static sccache binary (best-effort, zero API calls / zero auth) \
+    ( \
+      TAG="${SCCACHE_VERSION}"; \
+      if [ -z "${TAG}" ]; then \
+        TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/mozilla/sccache/releases/latest 2>/dev/null | sed -n 's#.*/tag/\([^/]*\)$#\1#p' || true)"; \
+      fi; \
+      [ -z "${TAG}" ] && TAG="v0.10.0"; \
+      ASSET="sccache-${TAG}-${SCCACHE_TRIPLE}.tar.gz"; \
+      TMP_SC="$(mktemp -d /tmp/sccache.XXXXXX)"; \
+      if curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+           -o "${TMP_SC}/${ASSET}" "https://github.com/mozilla/sccache/releases/download/${TAG}/${ASSET}"; then \
+        tar -xzf "${TMP_SC}/${ASSET}" -C "${TMP_SC}"; \
+        BIN="$(find "${TMP_SC}" -type f -name sccache | head -n1)"; \
+        if [ -n "${BIN}" ]; then \
+          install -m 0755 "${BIN}" /usr/local/bin/sccache; \
+        fi; \
+      fi; \
+      rm -rf "${TMP_SC}"; \
+    ) || true; \
+    { \
+      printf 'BUILT_UTC=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; \
+      printf 'GENTOO_ARCH=%s\n' "${GENTOO_ARCH}"; \
+      printf 'GENTOO_PROFILE=%s\n' "${GENTOO_PROFILE}"; \
+      printf 'PKGCHECK_VERSION=%s\n' "$(pkgcheck --version 2>/dev/null | head -n1 || echo unknown)"; \
+      printf 'GIT_VERSION=%s\n' "$(git --version 2>/dev/null | head -n1 || echo unknown)"; \
+      printf 'CCACHE_VERSION=%s\n' "$(ccache --version 2>/dev/null | head -n1 || echo unknown)"; \
+      printf 'MERRY_VERSION=%s\n' "$(/usr/local/bin/merry --version 2>/dev/null | head -n1 || echo unknown)"; \
+      printf 'SCCACHE_VERSION=%s\n' "$(/usr/local/bin/sccache --version 2>/dev/null | head -n1 || echo absent)"; \
+    } > /etc/gentoo-ci-base-release; \
+    # Purge ephemeral Portage tree, distfiles, binpkgs, build tmp, and logs from final layer \
+    rm -rf \
+      /var/db/repos/gentoo/* \
+      /var/cache/binpkgs/* \
+      /var/cache/binhost/* \
+      /var/cache/distfiles/* \
+      /var/tmp/portage/* \
+      /var/log/emerge* \
+      /var/log/portage/* \
+      /tmp/* \
+      /root/.cache \
+      /root/.docker \
+      /root/.netrc
