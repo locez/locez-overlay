@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -12,10 +13,247 @@ from typing import Any
 
 from .common import BumpError, get_local_version, run, version_key
 from .notify import fetch_open_failure_issues, parse_issue_meta
-from .plugins import run_custom_detect, run_guard_alerts
+from .plugins import run_custom_detect, run_guard_alerts, strategy_supports_pinned_target
 from .schema import AutomationConfig, generate_nvchecker_toml
 
 _NV_LOG_ERR_RE = re.compile(r"^\[E\s+[^\]]+\]\s+([a-z0-9_-]+/[a-zA-Z0-9_+-]+):\s+(.+)$")
+_COOLDOWN_STATE_VERSION = 1
+_MAX_SNAPSHOT_VERSIONS = 30
+
+
+def _utc_now(now: datetime.datetime | None = None) -> datetime.datetime:
+    dt = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _format_utc(dt: datetime.datetime) -> str:
+    return _utc_now(dt).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc(raw: Any) -> datetime.datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return _utc_now(dt)
+
+
+def load_cooldown_state(path: Path | None) -> dict[str, Any]:
+    """Load persisted cooldown first-seen state (fail-closed to empty state if missing/corrupt)."""
+    empty: dict[str, Any] = {"version": _COOLDOWN_STATE_VERSION, "seen": {}}
+    if path is None or not path.is_file():
+        return empty
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return empty
+    if not isinstance(raw, dict):
+        return empty
+    raw_seen = raw.get("seen")
+    if not isinstance(raw_seen, dict):
+        return empty
+    cleaned: dict[str, dict[str, Any]] = {}
+    for pkg, entry in raw_seen.items():
+        if not isinstance(pkg, str) or not isinstance(entry, dict):
+            continue
+        raw_versions = entry.get("versions")
+        if isinstance(raw_versions, dict):
+            clean_vers: dict[str, str] = {}
+            for ver, ts_raw in raw_versions.items():
+                first_seen = _parse_utc(ts_raw)
+                if isinstance(ver, str) and ver and first_seen is not None:
+                    clean_vers[ver] = _format_utc(first_seen)
+            if clean_vers:
+                cleaned[pkg] = {"versions": clean_vers}
+            continue
+        ver = entry.get("version")
+        first_seen = _parse_utc(entry.get("first_seen_at"))
+        if isinstance(ver, str) and ver and first_seen is not None:
+            cleaned[pkg] = {"version": ver, "first_seen_at": _format_utc(first_seen)}
+    return {"version": _COOLDOWN_STATE_VERSION, "seen": cleaned}
+
+
+def save_cooldown_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": _COOLDOWN_STATE_VERSION,
+        "seen": {k: state.get("seen", {})[k] for k in sorted(state.get("seen", {}))},
+    }
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def _extract_snapshot_versions(entry: dict[str, Any] | None, now_dt: datetime.datetime) -> dict[str, datetime.datetime]:
+    out: dict[str, datetime.datetime] = {}
+    if not isinstance(entry, dict):
+        return out
+    raw_versions = entry.get("versions")
+    if isinstance(raw_versions, dict):
+        for ver, ts_raw in raw_versions.items():
+            dt = _parse_utc(ts_raw)
+            if isinstance(ver, str) and ver and dt is not None and dt <= now_dt:
+                out[ver] = dt
+    else:
+        ver = entry.get("version")
+        dt = _parse_utc(entry.get("first_seen_at"))
+        if isinstance(ver, str) and ver and dt is not None and dt <= now_dt:
+            out[ver] = dt
+    return out
+
+
+def _is_mature_in_state(
+    cfg: AutomationConfig,
+    pkg: str,
+    state: dict[str, Any],
+    now_dt: datetime.datetime,
+) -> bool:
+    entry = state.get("seen", {}).get(pkg)
+    if not isinstance(entry, dict):
+        return False
+    min_age = cfg.effective_min_age_days(pkg)
+    raw_versions = entry.get("versions")
+    if isinstance(raw_versions, dict):
+        return any(
+            (now_dt - dt).total_seconds() >= min_age * 86400
+            for dt in (_parse_utc(ts) for ts in raw_versions.values())
+            if dt is not None
+        )
+    first_seen_dt = _parse_utc(entry.get("first_seen_at"))
+    if first_seen_dt is None:
+        return False
+    return (now_dt - first_seen_dt).total_seconds() >= min_age * 86400
+
+
+def apply_cooldown_filter(
+    cfg: AutomationConfig,
+    updates: list[dict[str, Any]],
+    state: dict[str, Any],
+    *,
+    checked_pkgs: set[str],
+    errored_pkgs: set[str],
+    woken_weekly_pkgs: set[str] | None = None,
+    now: datetime.datetime | None = None,
+    ignore_cooldown: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Enforce zero-fetch cooldown using persisted first-seen timestamps.
+
+    - `cooldown_mode = "latest"` (default): tracks only the latest upstream version; if upstream
+      advances before `min_age_days`, the timer resets so superseded/yanked versions are skipped.
+    - `cooldown_mode = "snapshot"` (pinned-target strategies only): retains multiple observed
+      candidate versions and releases the highest version that has aged >= `min_age_days`.
+    """
+    now_dt = _utc_now(now)
+    now_str = _format_utc(now_dt)
+    woken = woken_weekly_pkgs or set()
+    seen: dict[str, dict[str, Any]] = {
+        pkg: dict(entry)
+        for pkg, entry in state.get("seen", {}).items()
+        if pkg in cfg.packages and isinstance(entry, dict)
+    }
+
+    update_pkgs = {item["pkg"] for item in updates}
+    for pkg in checked_pkgs:
+        if pkg not in errored_pkgs and pkg not in update_pkgs:
+            seen.pop(pkg, None)
+
+    ready: list[dict[str, Any]] = []
+    cooling_down: list[dict[str, Any]] = []
+
+    for item in updates:
+        pkg = item["pkg"]
+        spec = cfg.get_package(pkg)
+        local_ver = str(item["local_ver"])
+        upstream_ver = str(item["upstream_ver"])
+        min_age_days = cfg.effective_min_age_days(pkg)
+
+        if ignore_cooldown or min_age_days <= 0:
+            ready.append(item)
+            continue
+
+        if spec.cooldown_mode == "snapshot":
+            if not strategy_supports_pinned_target(spec.strategy):
+                raise BumpError(
+                    f"{pkg}: cooldown_mode='snapshot' requires a pinned-target strategy, "
+                    f"but strategy '{spec.strategy}' fetches live upstream latest"
+                )
+            versions = {
+                ver: dt
+                for ver, dt in _extract_snapshot_versions(seen.get(pkg), now_dt).items()
+                if version_key(ver) > version_key(local_ver)
+            }
+            has_immature = any((now_dt - dt).total_seconds() < min_age_days * 86400 for dt in versions.values())
+            # When a weekly-cadence package wakes up mid-week solely to release a matured snapshot,
+            # avoid adding a brand-new mid-week snapshot if this week's pending snapshot is already queued.
+            if upstream_ver not in versions and not (pkg in woken and has_immature):
+                versions[upstream_ver] = now_dt
+            if len(versions) > _MAX_SNAPSHOT_VERSIONS:
+                keep = sorted(versions, key=version_key, reverse=True)[:_MAX_SNAPSHOT_VERSIONS]
+                versions = {v: versions[v] for v in keep}
+
+            seen[pkg] = {
+                "versions": {
+                    v: _format_utc(versions[v]) for v in sorted(versions, key=version_key)
+                }
+            }
+            mature = [
+                ver for ver, dt in versions.items() if (now_dt - dt).total_seconds() >= min_age_days * 86400
+            ]
+            if mature:
+                best_ver = max(mature, key=version_key)
+                ready.append({**item, "upstream_ver": best_ver})
+            else:
+                # Report the soonest-to-mature candidate (earliest first_seen_at, tie-broken by highest version)
+                soonest_dt = min(versions.values())
+                soonest_ver = max((v for v, dt in versions.items() if dt == soonest_dt), key=version_key)
+                elapsed_seconds = (now_dt - soonest_dt).total_seconds()
+                cooling_down.append(
+                    {
+                        **item,
+                        "upstream_ver": soonest_ver,
+                        "latest_ver": upstream_ver,
+                        "min_age_days": min_age_days,
+                        "first_seen_at": _format_utc(soonest_dt),
+                        "age_days": round(max(0.0, elapsed_seconds) / 86400.0, 2),
+                        "ready_at": _format_utc(soonest_dt + datetime.timedelta(days=min_age_days)),
+                    }
+                )
+            continue
+
+        prev = seen.get(pkg)
+        prev_dt = _parse_utc(prev.get("first_seen_at")) if prev and prev.get("version") == upstream_ver else None
+        if prev_dt is None or prev_dt > now_dt:
+            first_seen_dt = now_dt
+            first_seen_str = now_str
+            seen[pkg] = {"version": upstream_ver, "first_seen_at": first_seen_str}
+        else:
+            first_seen_dt = prev_dt
+            first_seen_str = _format_utc(first_seen_dt)
+            seen[pkg] = {"version": upstream_ver, "first_seen_at": first_seen_str}
+
+        elapsed_seconds = (now_dt - first_seen_dt).total_seconds()
+        if elapsed_seconds >= min_age_days * 86400:
+            ready.append(item)
+        else:
+            ready_at = _format_utc(first_seen_dt + datetime.timedelta(days=min_age_days))
+            cooling_down.append(
+                {
+                    **item,
+                    "min_age_days": min_age_days,
+                    "first_seen_at": first_seen_str,
+                    "age_days": round(max(0.0, elapsed_seconds) / 86400.0, 2),
+                    "ready_at": ready_at,
+                }
+            )
+
+    return ready, cooling_down, {"version": _COOLDOWN_STATE_VERSION, "seen": seen}
 
 
 def _parse_nvchecker_errors(stderr: str, default_pkg: str = "nvchecker") -> list[dict[str, str]]:
@@ -82,23 +320,39 @@ def detect_updates(
     only_pkg: str | None = None,
     throttle_failed: bool = False,
     skip_weekly: bool = False,
+    cooldown_state_file: Path | None = None,
+    ignore_cooldown: bool = False,
+    now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Run nvchecker (generated from autobump.toml), plugin custom detectors, and guard alert checks."""
+    """Run nvchecker (generated from autobump.toml), plugin custom detectors, cooldown gate, and guard alert checks."""
     updates: list[dict[str, Any]] = []
+    cooling_down: list[dict[str, Any]] = []
     throttled: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     zfs_alerts: list[dict[str, str]] = []
+    now_dt = _utc_now(now)
+    cooldown_state = load_cooldown_state(cooldown_state_file) if cooldown_state_file is not None else None
 
-    def _cadence_active(pkg_spec: Any) -> bool:
-        return bool(only_pkg) or not (skip_weekly and pkg_spec.cadence == "weekly")
+    woken_weekly_pkgs: set[str] = set()
+
+    def _cadence_active(pkg: str, pkg_spec: Any) -> bool:
+        if only_pkg or not (skip_weekly and pkg_spec.cadence == "weekly"):
+            return True
+        # Wake weekly-cadence packages once their persisted cooldown entry has matured so cron jitter
+        # never pushes a 7-day cooldown to 14 days.
+        if cooldown_state is not None and _is_mature_in_state(cfg, pkg, cooldown_state, now_dt):
+            woken_weekly_pkgs.add(pkg)
+            return True
+        return False
 
     nv_pkgs = [
         pkg
         for pkg, spec in sorted(cfg.packages.items())
         if spec.detect.get("type") == "nvchecker"
         and (not only_pkg or pkg == only_pkg)
-        and _cadence_active(spec)
+        and _cadence_active(pkg, spec)
     ]
+    checked_pkgs: set[str] = set(nv_pkgs)
 
     if nv_pkgs:
         with tempfile.TemporaryDirectory(prefix="nvchecker-") as tmp:
@@ -149,10 +403,11 @@ def detect_updates(
     for pkg, spec in sorted(cfg.packages.items()):
         if only_pkg and pkg != only_pkg:
             continue
-        if not _cadence_active(spec):
+        if not _cadence_active(pkg, spec):
             continue
         dtype = spec.detect.get("type", "none")
         if dtype not in ("none", "nvchecker"):
+            checked_pkgs.add(pkg)
             try:
                 found = run_custom_detect(cfg, spec)
                 if found:
@@ -174,8 +429,29 @@ def detect_updates(
     zfs_alerts.extend(guard_alerts)
     errors.extend(guard_errors)
 
+    if cooldown_state_file is not None:
+        assert cooldown_state is not None
+        errored_pkgs = {e["pkg"] for e in errors if e.get("pkg") in cfg.packages}
+        updates, cooling_down, next_state = apply_cooldown_filter(
+            cfg,
+            updates,
+            cooldown_state,
+            checked_pkgs=checked_pkgs,
+            errored_pkgs=errored_pkgs,
+            woken_weekly_pkgs=woken_weekly_pkgs,
+            now=now_dt,
+            ignore_cooldown=ignore_cooldown,
+        )
+        save_cooldown_state(cooldown_state_file, next_state)
+
     if throttle_failed and updates:
         open_issues = fetch_open_failure_issues(cfg)
         updates, throttled = filter_throttled_updates(updates, open_issues, cfg.notify.github_label)
 
-    return {"updates": updates, "throttled": throttled, "errors": errors, "zfs_alerts": zfs_alerts}
+    return {
+        "updates": updates,
+        "cooling_down": cooling_down,
+        "throttled": throttled,
+        "errors": errors,
+        "zfs_alerts": zfs_alerts,
+    }

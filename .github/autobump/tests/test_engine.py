@@ -48,7 +48,13 @@ from engine.deps import (
     stage_git_submodules,
     vendor_zig_deps,
 )
-from engine.detect import _parse_nvchecker_errors, detect_updates, filter_throttled_updates
+from engine.detect import (
+    _parse_nvchecker_errors,
+    apply_cooldown_filter,
+    detect_updates,
+    filter_throttled_updates,
+    load_cooldown_state,
+)
 from engine.git_pr import merge_pr, publish_pr
 from engine.notify import (
     close_github_failure_issue,
@@ -58,7 +64,7 @@ from engine.notify import (
     parse_issue_meta,
 )
 from engine.pipeline import publish_repair_result, run_repair_pipeline
-from engine.plugins import PLUGINS, STRATEGIES
+from engine.plugins import PLUGINS, STRATEGIES, strategy_supports_pinned_target
 from engine.plugins.antigravity import bump_antigravity_cli
 from engine.plugins.base import BumpContext
 from engine.plugins.cn_apps import WPS_SECURITY_KEY, sign_wps_url
@@ -95,6 +101,7 @@ from engine.schema import (
     AutomationConfig,
     BuildSpec,
     ConfigError,
+    DetectDefaults,
     OverlayConfig,
     PackageSpec,
     _parse_build_spec,
@@ -111,10 +118,19 @@ class TestSchemaAndConfig(unittest.TestCase):
 
     def test_load_config_and_strategies(self) -> None:
         self.assertEqual(self.cfg.overlay.name, "locez")
+        self.assertEqual(self.cfg.detect.default_min_age_days, 7)
+        self.assertEqual(self.cfg.effective_min_age_days("sys-kernel/xanmod-sources"), 3)
+        self.assertEqual(self.cfg.effective_min_age_days("sys-kernel/cachyos-sources"), 3)
+        self.assertEqual(self.cfg.effective_min_age_days("net-im/tencent-qq"), 7)
         self.assertGreaterEqual(len(self.cfg.packages), 19)
         for pkg, spec in self.cfg.packages.items():
             if spec.strategy:
                 self.assertIn(spec.strategy, STRATEGIES, f"Unknown strategy for {pkg}")
+            if spec.cooldown_mode == "snapshot":
+                self.assertTrue(
+                    strategy_supports_pinned_target(spec.strategy),
+                    f"{pkg}: cooldown_mode='snapshot' requires a pinned-target strategy (got {spec.strategy!r})",
+                )
             if spec.detect.get("type") != "none":
                 self.assertIsNotNone(
                     get_local_version(self.cfg.repo_root, pkg, spec.strategy),
@@ -157,6 +173,27 @@ class TestSchemaAndConfig(unittest.TestCase):
 
             (root / "metadata" / "autobump.toml").write_text(
                 '[overlay]\nname = "t"\n[packages."cat/demo"]\ndetect = { type = "none" }\nurl_template = "https://example.invalid"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(root)
+
+            (root / "metadata" / "autobump.toml").write_text(
+                '[overlay]\nname = "t"\n[detect]\ndefault_min_age_days = -1\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(root)
+
+            (root / "metadata" / "autobump.toml").write_text(
+                '[overlay]\nname = "t"\n[packages."cat/demo"]\ndetect = { type = "none" }\nmin_age_days = true\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(root)
+
+            (root / "metadata" / "autobump.toml").write_text(
+                '[overlay]\nname = "t"\n[packages."cat/demo"]\ndetect = { type = "none" }\ncooldown_mode = "bogus"\n',
                 encoding="utf-8",
             )
             with self.assertRaises(ConfigError):
@@ -908,32 +945,78 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         )
 
         autobump_yml = (workflows_dir / "autobump.yml").read_text(encoding="utf-8")
-        nv_match = re.search(r"nvchecker\[([^\]]+)\]", autobump_yml)
-        self.assertIsNotNone(
-            nv_match,
-            "CI (autobump.yml): Install nvchecker with its required extras (e.g. nvchecker[pypi,...]) "
-            "instead of bare nvchecker.",
+        self.assertIn(
+            "--require-hashes",
+            autobump_yml,
+            "SECURITY (autobump.yml): Install nvchecker strictly with --require-hashes from requirements-nvchecker.txt.",
         )
-        nv_extras = {e.strip().replace("_", "-") for e in nv_match.group(1).split(",")}
-        source_extra_map = {
-            "pypi": "pypi",
-            "htmlparser": "htmlparser",
-            "rpmrepo": "rpmrepo",
+        self.assertIn(
+            "--only-binary=:all:",
+            autobump_yml,
+            "SECURITY (autobump.yml): Restrict nvchecker pip install to prebuilt wheels (--only-binary=:all:).",
+        )
+        self.assertIn(
+            "-r .github/autobump/requirements-nvchecker.txt",
+            autobump_yml,
+            "SECURITY (autobump.yml): Install nvchecker from the hash-pinned lockfile .github/autobump/requirements-nvchecker.txt.",
+        )
+        self.assertNotIn(
+            "--upgrade",
+            autobump_yml,
+            "SECURITY (autobump.yml): Do not run unpinned 'pip install --upgrade' for nvchecker.",
+        )
+        self.assertIn("--cooldown-state", autobump_yml)
+        self.assertIn("actions/cache/restore@v6", autobump_yml)
+        self.assertIn("actions/cache/save@v6", autobump_yml)
+
+        nv_req_path = REPO_ROOT / ".github" / "autobump" / "requirements-nvchecker.txt"
+        self.assertTrue(nv_req_path.is_file(), "Missing hash-pinned .github/autobump/requirements-nvchecker.txt")
+        nv_req_text = nv_req_path.read_text(encoding="utf-8")
+        pinned_pkgs: dict[str, int] = {}
+        cur_pkg = ""
+        for raw_line in nv_req_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            pkg_m = re.match(r"^([A-Za-z0-9_.-]+)==([^\\\s]+)", line)
+            if pkg_m:
+                cur_pkg = pkg_m.group(1).lower().replace("_", "-")
+                pinned_pkgs[cur_pkg] = 0
+            elif "--hash=sha256:" in line and cur_pkg:
+                pinned_pkgs[cur_pkg] += 1
+        self.assertIn("nvchecker", pinned_pkgs)
+        for pkg_name, hash_cnt in pinned_pkgs.items():
+            self.assertGreater(
+                hash_cnt,
+                0,
+                f"SECURITY (requirements-nvchecker.txt): pinned package {pkg_name!r} is missing --hash=sha256 entries.",
+            )
+        source_dep_map = {
+            "pypi": "packaging",
+            "htmlparser": "lxml",
+            "rpmrepo": "zstandard",
             "jq": "jq",
-            "git_dulwich": "git-dulwich",
-            "git_pygit2": "git-pygit2",
+            "git_dulwich": "dulwich",
+            "git_pygit2": "pygit2",
         }
         cfg = load_config(REPO_ROOT)
         for pkg, spec in cfg.packages.items():
             if spec.detect.get("type") == "nvchecker":
-                needed = source_extra_map.get(spec.detect.get("source", ""))
+                needed = source_dep_map.get(spec.detect.get("source", ""))
                 if needed:
                     self.assertIn(
                         needed,
-                        nv_extras,
-                        f"CI (autobump.yml): {pkg} uses nvchecker source={spec.detect['source']!r}, "
-                        f"which requires extra {needed!r} in nvchecker[...].",
+                        pinned_pkgs,
+                        f"CI (requirements-nvchecker.txt): {pkg} uses nvchecker source={spec.detect['source']!r}, "
+                        f"which requires pinned dependency {needed!r}.",
                     )
+
+        weekly_health_yml = (workflows_dir / "weekly-health.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "if: github.event_name == 'workflow_dispatch' && inputs.include_live == true",
+            weekly_health_yml,
+            "SECURITY (weekly-health.yml): 9999 live builds must stay opt-in via workflow_dispatch (never scheduled).",
+        )
 
         # Base image secret-leak & hygiene guardrails
         docker_dir = REPO_ROOT / ".github" / "docker"
@@ -1443,6 +1526,228 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
                 close_github_failure_issue(cfg, "cat/demo", "live passed", stage="weekly-live")
             self.assertEqual(closed_nums, ["11"])
 
+    def test_zero_fetch_cooldown_state_and_edge_cases(self) -> None:
+        import datetime
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for pkg, eb in (
+                ("cat/app", "app-1.0.ebuild"),
+                ("sys-kernel/kern", "kern-6.12.1.ebuild"),
+                ("cat/weekly-app", "weekly-app-1.0.ebuild"),
+            ):
+                pdir = root / pkg
+                pdir.mkdir(parents=True)
+                (pdir / eb).write_text("EAPI=8\n", encoding="utf-8")
+
+            base_cfg = load_config(REPO_ROOT)
+            cfg = AutomationConfig(
+                repo_root=root,
+                overlay=base_cfg.overlay,
+                build=base_cfg.build,
+                notify=base_cfg.notify,
+                ai_repair=base_cfg.ai_repair,
+                detect=DetectDefaults(default_min_age_days=7),
+                packages={
+                    "cat/app": PackageSpec(
+                        pkg="cat/app",
+                        detect={"type": "nvchecker", "source": "github", "github": "org/app"},
+                        strategy="github-release",
+                    ),
+                    "sys-kernel/kern": PackageSpec(
+                        pkg="sys-kernel/kern",
+                        detect={"type": "nvchecker", "source": "github", "github": "org/kern"},
+                        strategy="kernel-xanmod",
+                        min_age_days=3,
+                    ),
+                    "cat/weekly-app": PackageSpec(
+                        pkg="cat/weekly-app",
+                        detect={"type": "nvchecker", "source": "github", "github": "org/weekly"},
+                        strategy="github-release",
+                        cadence="weekly",
+                    ),
+                },
+            )
+            state_file = root / "cooldown-state.json"
+
+            # Corrupt state fails closed to empty state without crashing
+            state_file.write_text("{not valid json", encoding="utf-8")
+            self.assertEqual(load_cooldown_state(state_file), {"version": 1, "seen": {}})
+
+            day0 = datetime.datetime(2026, 12, 1, 2, 0, 0, tzinfo=datetime.timezone.utc)
+            nv_versions = {
+                "cat/app": "1.1",
+                "sys-kernel/kern": "6.12.2",
+                "cat/weekly-app": "1.1",
+            }
+            seen_nv_pkgs: list[list[str]] = []
+
+            def fake_nv_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                conf = Path(cmd[cmd.index("-c") + 1])
+                parsed = tomllib.loads(conf.read_text(encoding="utf-8"))
+                queried = sorted(k for k in parsed if k != "__config__")
+                seen_nv_pkgs.append(queried)
+                new_json = Path(parsed["__config__"]["newver"])
+                payload = {
+                    "version": 2,
+                    "data": {p: {"version": nv_versions[p]} for p in queried if p in nv_versions},
+                }
+                new_json.write_text(json.dumps(payload), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch("engine.detect.run", side_effect=fake_nv_run),
+                patch("engine.detect.run_guard_alerts", return_value=([], [])),
+            ):
+                # Day 0: all 3 newly detected updates enter cooling_down -> 0 released to CI
+                r0 = detect_updates(cfg, cooldown_state_file=state_file, now=day0)
+                self.assertEqual(r0["updates"], [])
+                self.assertEqual([c["pkg"] for c in r0["cooling_down"]], ["cat/app", "cat/weekly-app", "sys-kernel/kern"])
+
+                # Day 2 (Tue, skip_weekly=True): weekly-app is NOT queried and its first_seen entry MUST be preserved
+                day2 = day0 + datetime.timedelta(days=2)
+                r2 = detect_updates(cfg, skip_weekly=True, cooldown_state_file=state_file, now=day2)
+                self.assertEqual(seen_nv_pkgs[-1], ["cat/app", "sys-kernel/kern"])
+                self.assertEqual(r2["updates"], [])
+                saved2 = load_cooldown_state(state_file)["seen"]
+                self.assertIn("cat/weekly-app", saved2)
+
+                # Day 3: kernel (min_age_days=3) matures; cat/app (7d) stays cooling down
+                day3 = day0 + datetime.timedelta(days=3)
+                r3 = detect_updates(cfg, skip_weekly=True, cooldown_state_file=state_file, now=day3)
+                self.assertEqual([u["pkg"] for u in r3["updates"]], ["sys-kernel/kern"])
+                self.assertEqual([c["pkg"] for c in r3["cooling_down"]], ["cat/app"])
+
+                # Day 4: cat/app upstream changes 1.1 -> 1.2 -> timer MUST reset to Day 4
+                day4 = day0 + datetime.timedelta(days=4)
+                nv_versions["cat/app"] = "1.2"
+                r4 = detect_updates(cfg, skip_weekly=True, cooldown_state_file=state_file, now=day4)
+                app_cool = next(c for c in r4["cooling_down"] if c["pkg"] == "cat/app")
+                self.assertEqual(app_cool["upstream_ver"], "1.2")
+                self.assertEqual(app_cool["age_days"], 0.0)
+                self.assertEqual(app_cool["first_seen_at"], "2026-12-05T02:00:00Z")
+
+                # Day 7 (skip_weekly=True): weekly-app matured at Day 7 so it wakes up and releases;
+                # cat/app (reset on Day 4) is only 3 days old so it stays cooling down;
+                # kernel caught up locally -> pruned from state.
+                (root / "sys-kernel" / "kern" / "kern-6.12.2.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+                day7 = day0 + datetime.timedelta(days=7)
+                r7 = detect_updates(cfg, skip_weekly=True, cooldown_state_file=state_file, now=day7)
+                self.assertIn("cat/weekly-app", seen_nv_pkgs[-1])
+                self.assertEqual([u["pkg"] for u in r7["updates"]], ["cat/weekly-app"])
+                self.assertEqual([c["pkg"] for c in r7["cooling_down"]], ["cat/app"])
+                self.assertNotIn("sys-kernel/kern", load_cooldown_state(state_file)["seen"])
+
+                # ignore_cooldown=True immediately releases cat/app (1.2)
+                r_force = detect_updates(
+                    cfg, only_pkg="cat/app", cooldown_state_file=state_file, ignore_cooldown=True, now=day7
+                )
+                self.assertEqual([u["pkg"] for u in r_force["updates"]], ["cat/app"])
+                self.assertEqual(r_force["cooling_down"], [])
+
+            # Errored package must not have its persisted cooldown entry pruned
+            ready_e, cool_e, state_e = apply_cooldown_filter(
+                cfg,
+                [],
+                {"version": 1, "seen": {"cat/app": {"version": "1.2", "first_seen_at": "2026-12-05T02:00:00Z"}}},
+                checked_pkgs={"cat/app"},
+                errored_pkgs={"cat/app"},
+                now=day7,
+            )
+            self.assertEqual(ready_e, [])
+            self.assertEqual(cool_e, [])
+            self.assertIn("cat/app", state_e["seen"])
+
+            # Snapshot mode: tracks multiple versions for fast-releasing packages without starving,
+            # respects weekly wakeup without mid-week double-bumps, and rejects live-scraping strategies.
+            (root / "sci-ml" / "fast").mkdir(parents=True)
+            (root / "sci-ml" / "fast" / "fast-0_pre90.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+            (root / "net-im" / "liveapp").mkdir(parents=True)
+            (root / "net-im" / "liveapp" / "liveapp-1.0.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+            snap_cfg = AutomationConfig(
+                repo_root=root,
+                overlay=base_cfg.overlay,
+                build=base_cfg.build,
+                notify=base_cfg.notify,
+                ai_repair=base_cfg.ai_repair,
+                detect=DetectDefaults(default_min_age_days=7),
+                packages={
+                    "sci-ml/fast": PackageSpec(
+                        pkg="sci-ml/fast",
+                        detect={"type": "nvchecker", "source": "github", "github": "org/fast"},
+                        strategy="github-release",
+                        cadence="weekly",
+                        cooldown_mode="snapshot",
+                    ),
+                    "net-im/liveapp": PackageSpec(
+                        pkg="net-im/liveapp",
+                        detect={"type": "nvchecker", "source": "regex", "url": "https://example.invalid"},
+                        strategy="feishu",
+                        cooldown_mode="snapshot",
+                    ),
+                },
+            )
+            with self.assertRaises(BumpError):
+                apply_cooldown_filter(
+                    snap_cfg,
+                    [{"pkg": "net-im/liveapp", "local_ver": "1.0", "upstream_ver": "1.1"}],
+                    {"version": 1, "seen": {}},
+                    checked_pkgs={"net-im/liveapp"},
+                    errored_pkgs=set(),
+                    now=day0,
+                )
+
+            snap_state = root / "snap-state.json"
+            fast_ver = {"sci-ml/fast": "0_pre100"}
+
+            def fake_fast_nv(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                conf = Path(cmd[cmd.index("-c") + 1])
+                parsed = tomllib.loads(conf.read_text(encoding="utf-8"))
+                new_json = Path(parsed["__config__"]["newver"])
+                new_json.write_text(
+                    json.dumps({"version": 2, "data": {"sci-ml/fast": {"version": fast_ver["sci-ml/fast"]}}}),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch("engine.detect.run", side_effect=fake_fast_nv),
+                patch("engine.detect.run_guard_alerts", return_value=([], [])),
+            ):
+                # Mon W1 02:15Z: observe 0_pre100 -> cooling down
+                mon1 = datetime.datetime(2026, 12, 7, 2, 15, 0, tzinfo=datetime.timezone.utc)
+                sr1 = detect_updates(snap_cfg, only_pkg="sci-ml/fast", cooldown_state_file=snap_state, now=mon1)
+                self.assertEqual(sr1["updates"], [])
+                self.assertEqual(sr1["cooling_down"][0]["upstream_ver"], "0_pre100")
+
+                # Mon W2 02:05Z (10m cron jitter early): upstream already moved to 0_pre180;
+                # 0_pre100 is 6d23h50m (still cooling), 0_pre180 recorded alongside it without resetting 0_pre100!
+                fast_ver["sci-ml/fast"] = "0_pre180"
+                mon2 = datetime.datetime(2026, 12, 14, 2, 5, 0, tzinfo=datetime.timezone.utc)
+                sr2 = detect_updates(snap_cfg, only_pkg="sci-ml/fast", cooldown_state_file=snap_state, now=mon2)
+                self.assertEqual(sr2["updates"], [])
+                self.assertEqual(sr2["cooling_down"][0]["upstream_ver"], "0_pre100")
+                self.assertEqual(sr2["cooling_down"][0]["latest_ver"], "0_pre180")
+
+                # Tue W2 02:05Z (skip_weekly=True wakeup): 0_pre100 matured -> wakes up and releases 0_pre100;
+                # mid-week 0_pre190 is NOT added because 0_pre180 is already queued from Mon W2.
+                fast_ver["sci-ml/fast"] = "0_pre190"
+                tue2 = datetime.datetime(2026, 12, 15, 2, 5, 0, tzinfo=datetime.timezone.utc)
+                sr3 = detect_updates(snap_cfg, skip_weekly=True, cooldown_state_file=snap_state, now=tue2)
+                self.assertEqual([(u["pkg"], u["upstream_ver"]) for u in sr3["updates"]], [("sci-ml/fast", "0_pre100")])
+                persisted_vers = load_cooldown_state(snap_state)["seen"]["sci-ml/fast"]["versions"]
+                self.assertEqual(set(persisted_vers), {"0_pre100", "0_pre180"})
+
+                # After bumping locally to 0_pre100, Mon W3 releases 0_pre180 and prunes 0_pre100
+                (root / "sci-ml" / "fast" / "fast-0_pre100.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+                fast_ver["sci-ml/fast"] = "0_pre260"
+                mon3 = datetime.datetime(2026, 12, 21, 2, 5, 0, tzinfo=datetime.timezone.utc)
+                sr4 = detect_updates(snap_cfg, only_pkg="sci-ml/fast", cooldown_state_file=snap_state, now=mon3)
+                self.assertEqual([(u["pkg"], u["upstream_ver"]) for u in sr4["updates"]], [("sci-ml/fast", "0_pre180")])
+                persisted_vers3 = load_cooldown_state(snap_state)["seen"]["sci-ml/fast"]["versions"]
+                self.assertEqual(set(persisted_vers3), {"0_pre180", "0_pre260"})
+
     def test_cli_config_info_and_live_packages(self) -> None:
         info = json.loads(
             subprocess.check_output(
@@ -1452,6 +1757,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             )
         )
         self.assertEqual(info["overlay"]["name"], "locez")
+        self.assertEqual(info["detect"]["default_min_age_days"], 7)
         live = json.loads(
             subprocess.check_output(
                 [sys.executable, str(AUTOBUMP_DIR / "main.py"), "live-packages"],

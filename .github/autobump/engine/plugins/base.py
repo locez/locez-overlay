@@ -60,6 +60,7 @@ class StrategyPlugin:
     detect: CustomDetectFn | None = None
     guard_type: str = ""
     check_alerts: GuardAlertFn | None = None
+    supports_pinned_target: bool = False
 
 
 def require_latest_ebuild(ctx: BumpContext, *, skip_if_same: bool = True) -> tuple[str, Path]:

@@ -10,6 +10,7 @@ from typing import Any, Literal
 BuildMode = Literal["emerge-full", "emerge-bin", "kernel-sources", "dep-resolve"]
 MergePolicy = Literal["auto-merge", "pr-only", "issue-only"]
 Cadence = Literal["daily", "weekly"]
+CooldownMode = Literal["latest", "snapshot"]
 RetentionType = Literal["replace", "keep-latest"]
 RetentionGuard = Literal["none", "keep-last-zfs-compatible"]
 DetectType = Literal["none", "nvchecker", "wechat-head"]
@@ -18,6 +19,7 @@ VALID_BUILD_MODES: frozenset[str] = frozenset({"emerge-full", "emerge-bin", "ker
 VALID_ARCHES: frozenset[str] = frozenset({"x64", "arm64"})
 VALID_POLICIES: frozenset[str] = frozenset({"auto-merge", "pr-only", "issue-only"})
 VALID_CADENCES: frozenset[str] = frozenset({"daily", "weekly"})
+VALID_COOLDOWN_MODES: frozenset[str] = frozenset({"latest", "snapshot"})
 VALID_RETENTION_TYPES: frozenset[str] = frozenset({"replace", "keep-latest"})
 VALID_RETENTION_GUARDS: frozenset[str] = frozenset({"none", "keep-last-zfs-compatible"})
 VALID_DETECT_TYPES: frozenset[str] = frozenset({"none", "nvchecker", "wechat-head"})
@@ -45,6 +47,8 @@ VALID_PACKAGE_KEYS: frozenset[str] = frozenset(
         "detect",
         "strategy",
         "cadence",
+        "min_age_days",
+        "cooldown_mode",
         "retention",
         "policy",
         "build",
@@ -69,6 +73,11 @@ class OverlayConfig:
     @property
     def effective_distfiles_repo(self) -> str:
         return self.distfiles_repo or self.repository
+
+
+@dataclass(frozen=True)
+class DetectDefaults:
+    default_min_age_days: int = 0
 
 
 @dataclass(frozen=True)
@@ -142,6 +151,8 @@ class PackageSpec:
     strategy: str = ""
     strategy_opts: dict[str, Any] = field(default_factory=dict)
     cadence: Cadence = "daily"
+    min_age_days: int | None = None
+    cooldown_mode: CooldownMode = "latest"
     retention: RetentionSpec = field(default_factory=RetentionSpec)
     policy: MergePolicy = "pr-only"
     build: BuildSpec = field(default_factory=BuildSpec)
@@ -170,11 +181,16 @@ class AutomationConfig:
     ai_repair: AIRepairConfig
     packages: dict[str, PackageSpec]
     health: HealthConfig = field(default_factory=HealthConfig)
+    detect: DetectDefaults = field(default_factory=DetectDefaults)
 
     def get_package(self, pkg: str) -> PackageSpec:
         if pkg not in self.packages:
             raise KeyError(f"Package '{pkg}' is not declared in metadata/autobump.toml")
         return self.packages[pkg]
+
+    def effective_min_age_days(self, pkg: str) -> int:
+        spec = self.get_package(pkg)
+        return self.detect.default_min_age_days if spec.min_age_days is None else spec.min_age_days
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -186,6 +202,12 @@ def find_repo_root(start: Path | None = None) -> Path:
     if (fallback / "metadata" / "autobump.toml").is_file():
         return fallback
     raise FileNotFoundError("Could not locate metadata/autobump.toml in repository")
+
+
+def _parse_non_negative_int(label: str, raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ConfigError(f"{label} must be a non-negative integer, got {raw!r}")
+    return raw
 
 
 def _parse_build_spec(pkg: str, raw: dict[str, Any]) -> BuildSpec:
@@ -284,6 +306,15 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
         distfiles_repo=ov.get("distfiles_repo", ""),
     )
 
+    dt = raw.get("detect", {})
+    if not isinstance(dt, dict):
+        raise ConfigError("[detect] must be a table")
+    detect_defaults = DetectDefaults(
+        default_min_age_days=_parse_non_negative_int(
+            "detect.default_min_age_days", dt.get("default_min_age_days", 0)
+        )
+    )
+
     bd = raw.get("build", {})
     build = BuildDefaults(
         stage3_image=bd.get("stage3_image", BuildDefaults.stage3_image),
@@ -374,6 +405,16 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
         cadence = pdata.get("cadence", "daily")
         if cadence not in VALID_CADENCES:
             raise ConfigError(f"{pkg}: invalid cadence '{cadence}' (expected one of {sorted(VALID_CADENCES)})")
+        min_age_days = (
+            _parse_non_negative_int(f"{pkg}: min_age_days", pdata["min_age_days"])
+            if "min_age_days" in pdata
+            else None
+        )
+        cooldown_mode = pdata.get("cooldown_mode", "latest")
+        if cooldown_mode not in VALID_COOLDOWN_MODES:
+            raise ConfigError(
+                f"{pkg}: invalid cooldown_mode '{cooldown_mode}' (expected one of {sorted(VALID_COOLDOWN_MODES)})"
+            )
 
         smoke_script = str(pdata.get("smoke_test_script", "")).strip()
         if smoke_script:
@@ -391,6 +432,8 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
             strategy=strategy,
             strategy_opts=strategy_opts,
             cadence=cadence,
+            min_age_days=min_age_days,
+            cooldown_mode=cooldown_mode,
             retention=_parse_retention_spec(pkg, dict(pdata.get("retention", {}))),
             policy=policy,
             build=_parse_build_spec(pkg, dict(pdata.get("build", {}))),
@@ -419,6 +462,7 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
         ai_repair=ai_repair,
         packages=packages,
         health=health,
+        detect=detect_defaults,
     )
 
 

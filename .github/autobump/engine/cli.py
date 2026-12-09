@@ -51,6 +51,7 @@ def _cmd_config_info(cfg: AutomationConfig, _args: argparse.Namespace) -> int:
     _emit(
         {
             "overlay": asdict(cfg.overlay),
+            "detect": asdict(cfg.detect),
             "build": asdict(cfg.build),
             "notify": asdict(cfg.notify),
             "ai_repair": asdict(cfg.ai_repair),
@@ -67,6 +68,8 @@ def _cmd_detect(cfg: AutomationConfig, args: argparse.Namespace) -> int:
             only_pkg=args.only,
             throttle_failed=args.throttle_failed,
             skip_weekly=args.skip_weekly,
+            cooldown_state_file=Path(args.cooldown_state) if args.cooldown_state else None,
+            ignore_cooldown=args.ignore_cooldown,
         ),
         args.result_file,
     )
@@ -679,6 +682,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--only", help="Filter to a single package")
     p.add_argument("--throttle-failed", action="store_true", help="Skip versions that already have an open failure issue")
     p.add_argument("--skip-weekly", action="store_true", help="Skip packages with cadence='weekly' unless --only is set")
+    p.add_argument("--cooldown-state", default="", help="Path to persisted cooldown first-seen JSON state file")
+    p.add_argument("--ignore-cooldown", action="store_true", help="Bypass min_age_days cooldown gate (for urgent manual bumps)")
     p.add_argument("--result-file")
     p.set_defaults(func=_cmd_detect)
 

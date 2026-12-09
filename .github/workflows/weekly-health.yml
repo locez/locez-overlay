@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       include_live:
-        description: "Also run 9999 live ebuild builds"
+        description: "Also run 9999 live ebuild builds (disabled on schedule to avoid 0-day upstream code)"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -175,7 +175,8 @@ jobs:
           telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
 
   plan-live:
-    if: github.event_name != 'workflow_dispatch' || inputs.include_live == true
+    # Disabled on weekly schedule (0-day HEAD builds bypass supply-chain cooldown); opt-in via workflow_dispatch only.
+    if: github.event_name == 'workflow_dispatch' && inputs.include_live == true
     runs-on: [self-hosted, Linux, X64]
     outputs:
       matrix: ${{ steps.live.outputs.matrix }}

@@ -29,35 +29,38 @@ __all__ = [
     "bump_package",
     "run_custom_detect",
     "run_guard_alerts",
+    "strategy_supports_pinned_target",
 ]
 
 PLUGINS: dict[str, StrategyPlugin] = {
-    "pypi": StrategyPlugin(bump=bump_pypi),
-    "github-release": StrategyPlugin(bump=bump_github_release),
+    "pypi": StrategyPlugin(bump=bump_pypi, supports_pinned_target=True),
+    "github-release": StrategyPlugin(bump=bump_github_release, supports_pinned_target=True),
     "antigravity-cli": StrategyPlugin(bump=bump_antigravity_cli),
-    "cider": StrategyPlugin(bump=bump_cider),
-    "proton-ge": StrategyPlugin(bump=bump_proton_ge),
-    "dwproton": StrategyPlugin(bump=bump_dwproton),
+    "cider": StrategyPlugin(bump=bump_cider, supports_pinned_target=True),
+    "proton-ge": StrategyPlugin(bump=bump_proton_ge, supports_pinned_target=True),
+    "dwproton": StrategyPlugin(bump=bump_dwproton, supports_pinned_target=True),
     "tencent-qq": StrategyPlugin(bump=bump_tencent_qq),
     "qqmusic": StrategyPlugin(bump=bump_qqmusic),
     "wechat": StrategyPlugin(bump=bump_wechat, detect_type="wechat-head", detect=detect_wechat_update),
     "feishu": StrategyPlugin(bump=bump_feishu),
     "dingtalk": StrategyPlugin(bump=bump_dingtalk),
     "wps-office": StrategyPlugin(bump=bump_wps_office),
-    "go-vendor": StrategyPlugin(bump=bump_go_vendor),
-    "rust-vendor": StrategyPlugin(bump=bump_rust_vendor),
-    "rust-crates": StrategyPlugin(bump=bump_rust_crates),
-    "zig-vendor": StrategyPlugin(bump=bump_zig_vendor),
+    "go-vendor": StrategyPlugin(bump=bump_go_vendor, supports_pinned_target=True),
+    "rust-vendor": StrategyPlugin(bump=bump_rust_vendor, supports_pinned_target=True),
+    "rust-crates": StrategyPlugin(bump=bump_rust_crates, supports_pinned_target=True),
+    "zig-vendor": StrategyPlugin(bump=bump_zig_vendor, supports_pinned_target=True),
     "kernel-xanmod": StrategyPlugin(
         bump=bump_xanmod,
         guard_type="keep-last-zfs-compatible",
         check_alerts=check_zfs_unlock_alerts,
+        supports_pinned_target=True,
     ),
     "kernel-cachyos": StrategyPlugin(
         bump=bump_cachyos,
         local_version=get_cachyos_local_version,
         guard_type="keep-last-zfs-compatible",
         check_alerts=check_zfs_unlock_alerts,
+        supports_pinned_target=True,
     ),
 }
 
@@ -72,6 +75,12 @@ for _name, _plugin in PLUGINS.items():
         _CUSTOM_DETECTORS[_plugin.detect_type] = _plugin.detect
     if _plugin.guard_type and _plugin.check_alerts is not None:
         _GUARD_ALERTS[_plugin.guard_type] = _plugin.check_alerts
+
+
+def strategy_supports_pinned_target(strategy: str) -> bool:
+    """Return True when the bump strategy fetches the exact requested target_ver rather than live latest."""
+    plugin = PLUGINS.get(strategy)
+    return bool(plugin and plugin.supports_pinned_target)
 
 
 def run_custom_detect(cfg: AutomationConfig, spec: PackageSpec) -> tuple[str, str] | None:

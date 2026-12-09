@@ -9,6 +9,11 @@ on:
         description: "Optional single package to check/bump (e.g. media-sound/cider)"
         required: false
         default: ""
+      ignore_cooldown:
+        description: "Bypass min_age_days zero-fetch cooldown (for urgent manual bumps)"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: autobump-${{ github.ref }}
@@ -30,15 +35,23 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.x"
+          python-version: "3.14"
 
-      - name: Install nvchecker in isolated venv
+      - name: Install hash-pinned nvchecker in isolated venv
         run: |
           python3 -m venv "${{ runner.temp }}/nv-venv"
-          # Install all portable nvchecker extras (excluding Arch-only vercmp/pyalpm)
-          "${{ runner.temp }}/nv-venv/bin/pip" install --quiet --retries 5 --upgrade \
-            "nvchecker[pypi,awesomeversion,portage,htmlparser,rpmrepo,jq,git-dulwich,git-pygit2]>=2.15,<3"
+          "${{ runner.temp }}/nv-venv/bin/pip" install --quiet --retries 5 \
+            --require-hashes --no-deps --only-binary=:all: \
+            -r .github/autobump/requirements-nvchecker.txt
           echo "${{ runner.temp }}/nv-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Restore cooldown state cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/cooldown-state.json
+          key: autobump-cooldown-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            autobump-cooldown-v1-
 
       - name: Detect outdated packages & ZFS unlock signals
         id: detect
@@ -46,8 +59,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_PKG: ${{ inputs.package }}
+          IGNORE_COOLDOWN: ${{ inputs.ignore_cooldown }}
         run: |
-          ARGS=(detect --result-file "${{ runner.temp }}/detect.json")
+          COOLDOWN_STATE="${{ runner.temp }}/cooldown-state.json"
+          ARGS=(detect --cooldown-state "$COOLDOWN_STATE" --result-file "${{ runner.temp }}/detect.json")
+          if [ "$IGNORE_COOLDOWN" = "true" ]; then
+            ARGS+=(--ignore-cooldown)
+          fi
           if [ -n "$INPUT_PKG" ]; then
             ARGS+=(--only "$INPUT_PKG")
           elif [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%u)" != "1" ]; then
@@ -59,12 +77,35 @@ jobs:
 
           UPDATES=$(jq -c '.updates' "${{ runner.temp }}/detect.json")
           COUNT=$(jq '.updates | length' "${{ runner.temp }}/detect.json")
+          COOL_COUNT=$(jq '.cooling_down | length' "${{ runner.temp }}/detect.json")
           echo "matrix=$UPDATES" >> "$GITHUB_OUTPUT"
           if [ "$COUNT" -gt 0 ]; then
             echo "has_updates=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_updates=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -s "$COOLDOWN_STATE" ]; then
+            echo "state_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "state_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$COOL_COUNT" -gt 0 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Cooling Down (Zero-Fetch Supply-Chain Gate)"
+              echo ""
+              echo "| Package | Local | Upstream | Age (days) | Min Age | Ready At (UTC) |"
+              echo "| :--- | :--- | :--- | ---: | ---: | :--- |"
+              jq -r '.cooling_down[] | "| `\(.pkg)` | `\(.local_ver)` | `\(.upstream_ver)` | \(.age_days) | \(.min_age_days) | `\(.ready_at)` |"' "${{ runner.temp }}/detect.json"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save cooldown state cache
+        if: steps.detect.outputs.state_ready == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/cooldown-state.json
+          key: autobump-cooldown-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Notify on detection errors or ZFS kernel unlock
         if: always()

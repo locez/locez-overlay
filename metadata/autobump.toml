@@ -12,6 +12,11 @@ distfiles_repo = "locez/locez-overlay-distfiles"
 base_branch = "master"
 maintainer = "locez"
 
+[detect]
+# Zero-fetch supply-chain cooldown: wait N full days after first observing a new upstream version
+# before fetching artifacts or running CI. Individual packages may override with `min_age_days`.
+default_min_age_days = 7
+
 [build]
 # Pre-baked multi-arch GHCR CI base image (auto-falls back to stage3_image if unavailable)
 ci_base_image = "ghcr.io/locez/locez-overlay-ci-base:latest"
@@ -141,6 +146,7 @@ build = { mode = "emerge-bin" }
 detect = { type = "nvchecker", source = "github", github = "yetone/magpie", use_latest_release = true, prefix = "v" }
 strategy = { type = "github-release", url_template = "https://github.com/yetone/magpie/releases/download/v{ver}/magpie-cli-linux-amd64", dist_template = "magpie-bin-{ver}-cli-amd64", extra_dists = [{ url_template = "https://github.com/yetone/magpie/releases/download/v{ver}/magpie-cli-linux-arm64", dist_template = "magpie-bin-{ver}-cli-arm64" }, { url_template = "https://github.com/yetone/magpie/releases/download/v{ver}/magpie-linux-amd64", dist_template = "magpie-bin-{ver}-gui-amd64" }, { url_template = "https://github.com/yetone/magpie/releases/download/v{ver}/magpie-linux-arm64", dist_template = "magpie-bin-{ver}-gui-arm64" }, { url_template = "https://raw.githubusercontent.com/yetone/magpie/v{ver}/site/public/img/icon-256.png", dist_template = "magpie-bin-{ver}-icon-256.png" }] }
 cadence = "weekly"
+cooldown_mode = "snapshot"
 retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin", use = ["-gui"] }
@@ -176,6 +182,7 @@ build = { mode = "emerge-full", test = true }
 [packages."sys-kernel/xanmod-sources"]
 detect = { type = "nvchecker", source = "gitlab", gitlab = "xanmod/linux", use_max_tag = true, include_regex = "[0-9]+\\.[0-9]+\\.[0-9]+-xanmod[0-9]+", from_pattern = "-xanmod[0-9]+$", to_pattern = "" }
 strategy = "kernel-xanmod"
+min_age_days = 3
 retention = { type = "replace", guard = "keep-last-zfs-compatible" }
 policy = "auto-merge"
 build = { mode = "kernel-sources", use_sets = [["-zfs"]], check_kconfig = true }
@@ -183,6 +190,7 @@ build = { mode = "kernel-sources", use_sets = [["-zfs"]], check_kconfig = true }
 [packages."sys-kernel/cachyos-sources"]
 detect = { type = "nvchecker", source = "github", github = "CachyOS/linux", use_max_tag = true, include_regex = "cachyos-[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+", from_pattern = "^cachyos-", to_pattern = "" }
 strategy = "kernel-cachyos"
+min_age_days = 3
 retention = { type = "replace", guard = "keep-last-zfs-compatible" }
 policy = "auto-merge"
 build = { mode = "kernel-sources", use_sets = [["bore", "rt", "thin", "-zfs"], ["-bore", "prjc", "-zfs"]], check_kconfig = true }
@@ -240,6 +248,7 @@ build = { mode = "emerge-bin" }
 detect = { type = "nvchecker", source = "github", github = "ggml-org/llama.cpp", use_max_tag = true, include_regex = "b[0-9]+", from_pattern = "^b([0-9]+)$", to_pattern = "0_pre\\1" }
 strategy = { type = "github-release", tag_ver_strip_prefix = "0_pre", url_template = "https://github.com/ggml-org/llama.cpp/archive/refs/tags/b{tag_ver}.tar.gz", dist_template = "llama-cpp-{ver}.tar.gz", extra_dists = [{ url_template = "https://github.com/ggml-org/llama.cpp/releases/download/b{tag_ver}/llama-b{tag_ver}-ui.tar.gz", dist_template = "llama-cpp-{ver}-ui.tar.gz" }], preserve_dists = ["ggml-org_models_tinyllamas_*.gguf"] }
 cadence = "weekly"
+cooldown_mode = "snapshot"
 retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-full", use = ["-cuda", "-rocm", "-native", "-lto"], test = false }
