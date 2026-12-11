@@ -3,7 +3,7 @@
 
 EAPI=8
 
-inherit desktop xdg
+inherit desktop systemd xdg
 
 DESCRIPTION="Local AI gateway and model manager pooling subscriptions across coding agents"
 HOMEPAGE="https://usemagpie.ai https://github.com/yetone/magpie"
@@ -55,6 +55,8 @@ src_install() {
 	local arch=$(usex amd64 amd64 arm64)
 	newbin "${DISTDIR}/${P}-${flavor}-${arch}" magpie
 
+	systemd_newunit "${FILESDIR}/magpie-at.service" magpie@.service
+
 	if use gui; then
 		newicon -s 256 "${DISTDIR}/${P}-icon-256.png" magpie.png
 		cat > "${T}/magpie.desktop" <<-EOF || die
@@ -80,4 +82,9 @@ pkg_postinst() {
 		elog "Built without USE=gui (headless CLI/TUI/Web UI build)."
 		elog "Run 'magpie tui' or 'magpie web', or enable USE=gui for the desktop app."
 	fi
+	elog "To run Magpie headlessly on boot via systemd:"
+	elog "  systemctl enable --now magpie@<user>.service"
+	elog "Optional overrides (MAGPIE_SERVE_ARGS, MAGPIE_WEB_KEY, MAGPIE_ADDR) can be"
+	elog "placed in /etc/magpie/env or /etc/magpie/<user>.env."
+	elog "Alternatively, run 'magpie daemon install --web' for a per-user service."
 }

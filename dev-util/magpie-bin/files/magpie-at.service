@@ -1,0 +1,18 @@
+[Unit]
+Description=Magpie AI gateway and web UI (%i)
+Documentation=https://usemagpie.ai/docs/start
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+Environment="MAGPIE_SERVE_ARGS=--web"
+EnvironmentFile=-/etc/magpie/env
+EnvironmentFile=-/etc/magpie/%i.env
+ExecStart=/usr/bin/magpie serve $MAGPIE_SERVE_ARGS
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
