@@ -6,7 +6,7 @@ EAPI=8
 DESCRIPTION="Google Antigravity CLI (agy) - terminal-based AI coding agent"
 HOMEPAGE="https://antigravity.google/product/antigravity-cli"
 
-MY_BUILD_ID="5842117080252416"
+MY_BUILD_ID="6688508300099584"
 MY_URI="https://storage.googleapis.com/antigravity-public/antigravity-cli/${PV}-${MY_BUILD_ID}"
 SRC_URI="
 	amd64? (
