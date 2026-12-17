@@ -151,6 +151,22 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin", use = ["-gui"] }
 
+[packages."dev-util/merry"]
+detect = { type = "nvchecker", source = "github", github = "locez/merry", use_latest_release = true, prefix = "v" }
+strategy = { type = "rust-vendor", node_build = { dir = "web", script = "build", dist_dir = "dist" } }
+min_age_days = 0
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-full", test = false }
+
+[packages."dev-util/merry-bin"]
+detect = { type = "nvchecker", source = "github", github = "locez/merry", use_latest_release = true, prefix = "v" }
+strategy = { type = "github-release", url_template = "https://github.com/locez/merry/releases/download/v{ver}/merry-v{ver}-x86_64-unknown-linux-musl.tar.gz", dist_template = "merry-bin-{ver}-amd64.tar.gz", extra_dists = [{ url_template = "https://github.com/locez/merry/releases/download/v{ver}/merry-v{ver}-aarch64-unknown-linux-musl.tar.gz", dist_template = "merry-bin-{ver}-arm64.tar.gz" }] }
+min_age_days = 0
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-bin" }
+
 [packages."media-sound/cider"]
 detect = { type = "nvchecker", source = "regex", url = "https://repo.cider.sh/apt/pool/main/", regex = 'cider-v([0-9]+(?:\.[0-9]+)+)-linux-x64\.deb' }
 strategy = "cider"
