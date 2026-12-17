@@ -616,6 +616,9 @@ def _cmd_build_deps(cfg: AutomationConfig, args: argparse.Namespace) -> int:
             zig_manifest_dir=args.zig_manifest_dir,
             zig_deps=zig_deps,
             git_submodules=git_submodules,
+            node_project_dir=args.node_project_dir,
+            node_build_script=args.node_build_script,
+            node_dist_dir=args.node_dist_dir,
         ),
     )
     _emit(res, args.result_file)
@@ -900,6 +903,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--zig-manifest-dir", default="", help="Subdirectory containing build.zig.zon (for zig or hybrid rust+zig)")
     p.add_argument("--zig-deps", default="", help="Optional comma-separated lazy Zig dependency names to include")
     p.add_argument("--git-submodules", default="", help="Optional comma-separated git submodule paths (or '*' for all) to bundle")
+    p.add_argument("--node-project-dir", default="", help="Optional subdirectory containing package.json to prebuild static web/dist assets")
+    p.add_argument("--node-build-script", default="build", help="npm script name for --node-project-dir (default: build)")
+    p.add_argument("--node-dist-dir", default="dist", help="Output directory relative to --node-project-dir to bundle (default: dist)")
     p.add_argument("--upload", action="store_true", help="Upload tarball to overlay.distfiles_repo GitHub Release")
     p.add_argument("--result-file")
     p.set_defaults(func=_cmd_build_deps)

@@ -66,6 +66,12 @@ jobs:
             pip install --quiet pycargoebuild
           fi
 
+      - name: Set up Node.js (for vendor strategies with optional node_build)
+        if: inputs.strategy == 'rust-vendor' || inputs.strategy == 'zig-vendor'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Bump ebuild & Manifest
         id: bump
         continue-on-error: true

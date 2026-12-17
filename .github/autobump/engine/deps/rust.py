@@ -38,6 +38,13 @@ def extract_rust_git_sources(vendor_stdout: str) -> str:
     return ("\n\n".join(b for b in blocks if b) + "\n") if blocks else ""
 
 
+def _normalize_rust_version(ver: str) -> str:
+    cleaned = ver.strip()
+    if re.fullmatch(r"[0-9]+\.[0-9]+", cleaned):
+        return f"{cleaned}.0"
+    return cleaned
+
+
 def _read_cargo_rust_version(cargo_toml: Path) -> str:
     if not cargo_toml.is_file():
         return ""
@@ -49,10 +56,10 @@ def _read_cargo_rust_version(cargo_toml: Path) -> str:
         sec = data.get(section)
         if isinstance(sec, dict):
             if isinstance(sec.get("rust-version"), str):
-                return sec["rust-version"]
+                return _normalize_rust_version(sec["rust-version"])
             pkg = sec.get("package")
             if isinstance(pkg, dict) and isinstance(pkg.get("rust-version"), str):
-                return pkg["rust-version"]
+                return _normalize_rust_version(pkg["rust-version"])
     return ""
 
 

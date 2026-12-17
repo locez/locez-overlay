@@ -33,6 +33,9 @@ class DepsOptions:
     git_submodules: tuple[str, ...] = ()
     git_repo_url: str = ""
     git_ref: str = ""
+    node_project_dir: str = ""
+    node_build_script: str = "build"
+    node_dist_dir: str = "dist"
 
 
 @dataclass(frozen=True)

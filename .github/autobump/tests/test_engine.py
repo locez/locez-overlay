@@ -2359,6 +2359,70 @@ build = { mode = "emerge-full" }
                 "from-submodule\n",
             )
 
+    def test_node_dist_staging_and_rust_version_normalization(self) -> None:
+        from unittest import mock
+
+        from engine.deps import stage_node_dist
+        from engine.deps.rust import _read_cargo_rust_version
+
+        spec = PackageSpec(
+            pkg="dev-util/demo",
+            strategy="rust-vendor",
+            strategy_opts={"node_build": {"dir": "web", "script": "build", "dist_dir": "dist"}},
+        )
+        opts = deps_options_from_spec(spec)
+        self.assertEqual(opts.node_project_dir, "web")
+        self.assertEqual(opts.node_build_script, "build")
+        self.assertEqual(opts.node_dist_dir, "dist")
+
+        with self.assertRaises(ConfigError):
+            _parse_strategy_spec("dev-util/demo", {"type": "rust-vendor", "node_build": "bad"})
+        with self.assertRaises(ConfigError):
+            _parse_strategy_spec("dev-util/demo", {"type": "rust-vendor", "node_build": {"script": "build"}})
+        with self.assertRaises(ConfigError):
+            _parse_strategy_spec("dev-util/demo", {"type": "rust-vendor", "node_build": {"dir": "web", "script": ""}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cargo_toml = root / "Cargo.toml"
+            cargo_toml.write_text('[workspace.package]\nrust-version = "1.95"\n', encoding="utf-8")
+            self.assertEqual(_read_cargo_rust_version(cargo_toml), "1.95.0")
+
+            src_root = root / "demo-1.0.0"
+            web_dir = src_root / "web"
+            web_dir.mkdir(parents=True)
+            (web_dir / "package.json").write_text('{"name":"demo-web"}\n', encoding="utf-8")
+            (web_dir / "package-lock.json").write_text('{"lockfileVersion":3}\n', encoding="utf-8")
+            stage = root / "stage"
+            stage.mkdir()
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, *, cwd=None, env=None, **_kwargs):
+                calls.append(list(cmd))
+                if cmd[:2] == ["npm", "run"]:
+                    dist = Path(cwd) / "dist"
+                    dist.mkdir(parents=True, exist_ok=True)
+                    (dist / "index.html").write_text("<html>ok</html>\n", encoding="utf-8")
+                    (dist / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch("engine.deps.node.run", side_effect=fake_run):
+                out = stage_node_dist(src_root, stage, project_dir="web", script="build", dist_dir="dist")
+
+            self.assertEqual(calls, [["npm", "ci"], ["npm", "run", "build"]])
+            self.assertEqual(out.members, ("demo-1.0.0/web/dist",))
+            self.assertTrue((stage / "demo-1.0.0" / "web" / "dist" / "index.html").is_file())
+            self.assertTrue((stage / "demo-1.0.0" / "web" / "dist" / "app.js").is_file())
+            self.assertFalse((stage / "demo-1.0.0" / "web" / "node_modules").exists())
+
+            with self.assertRaises(BumpError):
+                stage_node_dist(src_root, stage, project_dir="../escape")
+            with self.assertRaises(BumpError):
+                stage_node_dist(src_root, stage, project_dir="web", script="build; rm -rf /")
+            with self.assertRaises(BumpError):
+                stage_node_dist(src_root, stage, project_dir="web", dist_dir="../escape")
+
 
 class TestLocalCachePrune(unittest.TestCase):
     def test_prune_binpkgs_dead_versions_and_lru_watermark(self) -> None:

@@ -77,6 +77,10 @@ jobs:
         with:
           go-version: "stable"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Ensure Rust toolchain is available
         run: |
           if ! command -v cargo >/dev/null 2>&1; then

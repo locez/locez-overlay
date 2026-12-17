@@ -34,6 +34,7 @@ from .common import (
     pack_deterministic_tar_xz,
 )
 from .go import build_go_deps_tarball
+from .node import stage_node_dist
 from .rust import stage_rust_deps
 from .submodules import infer_git_source_from_archive_url, stage_git_submodules
 from .zig import stage_zig_deps
@@ -55,12 +56,19 @@ def deps_options_from_spec(spec: PackageSpec | None, *, src_url: str = "") -> De
     opts = spec.strategy_opts
     submodules = _parse_submodules_opt(opts.get("submodules"))
     git_repo_url, git_ref = infer_git_source_from_archive_url(src_url) if src_url else ("", "")
+    node_cfg = opts.get("node_build") if isinstance(opts.get("node_build"), dict) else {}
+    node_dir = str(node_cfg.get("dir", "")).strip()
+    node_script = str(node_cfg.get("script", "build")).strip() or "build"
+    node_dist = str(node_cfg.get("dist_dir", "dist")).strip() or "dist"
     if spec.strategy == "go-vendor":
         return DepsOptions(
             go_build_target=str(opts.get("build_target", ".")) or ".",
             git_submodules=submodules,
             git_repo_url=git_repo_url,
             git_ref=git_ref,
+            node_project_dir=node_dir,
+            node_build_script=node_script,
+            node_dist_dir=node_dist,
         )
     if spec.strategy in ("rust-vendor", "rust-crates"):
         zig_cfg = opts.get("zig") if isinstance(opts.get("zig"), dict) else {}
@@ -71,6 +79,9 @@ def deps_options_from_spec(spec: PackageSpec | None, *, src_url: str = "") -> De
             git_submodules=submodules,
             git_repo_url=git_repo_url,
             git_ref=git_ref,
+            node_project_dir=node_dir,
+            node_build_script=node_script,
+            node_dist_dir=node_dist,
         )
     if spec.strategy == "zig-vendor":
         return DepsOptions(
@@ -79,6 +90,9 @@ def deps_options_from_spec(spec: PackageSpec | None, *, src_url: str = "") -> De
             git_submodules=submodules,
             git_repo_url=git_repo_url,
             git_ref=git_ref,
+            node_project_dir=node_dir,
+            node_build_script=node_script,
+            node_dist_dir=node_dist,
         )
     return DepsOptions()
 
@@ -118,6 +132,15 @@ def _build_deps_archive(
                     zig_deps=options.zig_deps,
                 )
                 members.extend(zig_out.members)
+            if options.node_project_dir:
+                node_out = stage_node_dist(
+                    src_root,
+                    stage,
+                    project_dir=options.node_project_dir,
+                    script=options.node_build_script,
+                    dist_dir=options.node_dist_dir,
+                )
+                members.extend(node_out.members)
             pack_deterministic_tar_xz(stage, members, out_tar)
             return DepsBuildMeta(
                 kind="rust",
@@ -146,6 +169,15 @@ def _build_deps_archive(
                 zig_deps=options.zig_deps,
             )
             members.extend(zig_out.members)
+            if options.node_project_dir:
+                node_out = stage_node_dist(
+                    src_root,
+                    stage,
+                    project_dir=options.node_project_dir,
+                    script=options.node_build_script,
+                    dist_dir=options.node_dist_dir,
+                )
+                members.extend(node_out.members)
             pack_deterministic_tar_xz(stage, members, out_tar)
             return DepsBuildMeta(
                 kind="zig",

@@ -31,6 +31,7 @@ from .common import (
     pack_deterministic_tar_xz,
 )
 from .go import build_go_deps_tarball
+from .node import stage_node_dist
 from .orchestrator import (
     _expand_ebuild_vars,
     build_deps_for_package,
@@ -81,6 +82,7 @@ __all__ = [
     "resolve_packages_deps",
     "rewrite_ebuild_deps_metadata",
     "stage_git_submodules",
+    "stage_node_dist",
     "stage_rust_deps",
     "stage_zig_deps",
     "upload_deps_release",

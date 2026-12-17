@@ -285,6 +285,17 @@ def _parse_strategy_spec(pkg: str, raw: Any) -> tuple[str, dict[str, Any]]:
                 raise ConfigError(f"{pkg}: strategy.zig must be a table")
             if "deps" in zcfg and not isinstance(zcfg["deps"], list | tuple):
                 raise ConfigError(f"{pkg}: strategy.zig.deps must be a list of Zig dependency names")
+        if "node_build" in opts:
+            ncfg = opts["node_build"]
+            if not isinstance(ncfg, dict):
+                raise ConfigError(f"{pkg}: strategy.node_build must be a table")
+            ndir = ncfg.get("dir")
+            if not isinstance(ndir, str) or not ndir.strip():
+                raise ConfigError(f"{pkg}: strategy.node_build.dir must be a non-empty string")
+            if "script" in ncfg and (not isinstance(ncfg["script"], str) or not ncfg["script"].strip()):
+                raise ConfigError(f"{pkg}: strategy.node_build.script must be a non-empty string")
+            if "dist_dir" in ncfg and (not isinstance(ncfg["dist_dir"], str) or not ncfg["dist_dir"].strip()):
+                raise ConfigError(f"{pkg}: strategy.node_build.dist_dir must be a non-empty string")
         return stype.strip(), opts
     raise ConfigError(f"{pkg}: strategy must be a string or a table with 'type'")
 
