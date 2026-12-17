@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+    <maintainer type="person">
+        <email>irort3124@gmail.com</email>
+        <name>irort</name>
+    </maintainer>
+    <use>
+        <flag name="system-sqlite">Use the system-wide <pkg>dev-db/sqlite</pkg>
+            instead of bundled</flag>
+        <flag name="web">Install the Web trajectory viewer</flag>
+    </use>
+    <upstream>
+        <remote-id type="github">locez/merry</remote-id>
+    </upstream>
+</pkgmetadata>
