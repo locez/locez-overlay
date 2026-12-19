@@ -8,8 +8,8 @@ inherit desktop unpacker xdg
 DESCRIPTION="Feishu (Lark) collaboration suite by ByteDance"
 HOMEPAGE="https://www.feishu.cn/download"
 SRC_URI="
-	amd64? ( https://sf3-cn.feishucdn.com/obj/ee-appcenter/fc38d53a/Feishu-linux_x64-${PV}.deb )
-	arm64? ( https://sf3-cn.feishucdn.com/obj/ee-appcenter/8d668c7a/Feishu-linux_arm64-${PV}.deb )
+	amd64? ( https://sf3-cn.feishucdn.com/obj/ee-appcenter/3f2411ec/Feishu-linux_x64-${PV}.deb )
+	arm64? ( https://sf3-cn.feishucdn.com/obj/ee-appcenter/d83d6d7c/Feishu-linux_arm64-${PV}.deb )
 "
 
 S="${WORKDIR}"
