@@ -113,8 +113,10 @@ def detect_wechat_update(cfg: AutomationConfig, spec: PackageSpec) -> tuple[str,
             cur_size = int(parts[2])
     hdrs = http_head(WECHAT_X64_URL)
     cl = hdrs.get("content-length", "")
-    remote_size = int(cl) if cl.isdigit() else None
-    if remote_size is not None and cur_size is not None and remote_size != cur_size:
+    if not cl.isdigit():
+        raise BumpError(f"WeChat HEAD response for {WECHAT_X64_URL} missing valid Content-Length header")
+    remote_size = int(cl)
+    if cur_size is not None and remote_size != cur_size:
         return (local_ver, f"size-{remote_size}")
     return None
 

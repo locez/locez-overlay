@@ -131,6 +131,7 @@ build = { mode = "emerge-full", test = false }
 [packages."dev-util/antigravity-cli"]
 detect = { type = "nvchecker", source = "regex", url = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json", regex = '"version"\s*:\s*"([0-9]+(?:\.[0-9]+)+)"' }
 strategy = "antigravity-cli"
+min_age_days = 0
 retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }
@@ -138,6 +139,8 @@ build = { mode = "emerge-bin" }
 [packages."dev-util/grok-cli"]
 detect = { type = "nvchecker", source = "regex", url = "https://x.ai/cli/unified/latest", regex = "([0-9]+\\.[0-9]+\\.[0-9]+)" }
 strategy = { type = "github-release", url_template = "https://x.ai/cli/unified/agent-host-{ver}-linux-x86_64.zst", dist_template = "grok-cli-{ver}-amd64.zst", extra_dists = [{ url_template = "https://x.ai/cli/unified/agent-host-{ver}-linux-aarch64.zst", dist_template = "grok-cli-{ver}-arm64.zst" }] }
+cadence = "weekly"
+cooldown_mode = "snapshot"
 retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }
@@ -199,6 +202,7 @@ build = { mode = "emerge-full", test = true }
 detect = { type = "nvchecker", source = "gitlab", gitlab = "xanmod/linux", use_max_tag = true, include_regex = "[0-9]+\\.[0-9]+\\.[0-9]+-xanmod[0-9]+", from_pattern = "-xanmod[0-9]+$", to_pattern = "" }
 strategy = "kernel-xanmod"
 min_age_days = 3
+cooldown_mode = "snapshot"
 retention = { type = "replace", guard = "keep-last-zfs-compatible" }
 policy = "auto-merge"
 build = { mode = "kernel-sources", use_sets = [["-zfs"]], check_kconfig = true }
@@ -207,6 +211,7 @@ build = { mode = "kernel-sources", use_sets = [["-zfs"]], check_kconfig = true }
 detect = { type = "nvchecker", source = "github", github = "CachyOS/linux", use_max_tag = true, include_regex = "cachyos-[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+", from_pattern = "^cachyos-", to_pattern = "" }
 strategy = "kernel-cachyos"
 min_age_days = 3
+cooldown_mode = "snapshot"
 retention = { type = "replace", guard = "keep-last-zfs-compatible" }
 policy = "auto-merge"
 build = { mode = "kernel-sources", use_sets = [["bore", "rt", "thin", "-zfs"], ["-bore", "prjc", "-zfs"]], check_kconfig = true }
@@ -242,6 +247,7 @@ build = { mode = "emerge-bin" }
 [packages."net-im/dingtalk"]
 detect = { type = "nvchecker", source = "httpheader", url = "https://www.dingtalk.com/win/d/qd=linux_amd64", method = "GET", follow_redirects = false, header = "location", regex = 'com\.alibabainc\.dingtalk_([0-9]+(?:\.[0-9]+)+)_amd64\.deb' }
 strategy = "dingtalk"
+cooldown_mode = "snapshot"
 retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }

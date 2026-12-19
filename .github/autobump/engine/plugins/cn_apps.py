@@ -6,14 +6,14 @@ import hashlib
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 
-from ..common import BumpError, BumpSkip, download_file, http_get_redirect_location, http_get_text
+from ..common import BumpError, BumpSkip, download_file, http_get_text, http_head
 from .base import BumpContext, commit_ebuild_bump, require_latest_ebuild
 
 FEISHU_API_URL = "https://www.feishu.cn/api/downloads"
-DINGTALK_AMD64_REDIRECT = "https://www.dingtalk.com/win/d/qd=linux_amd64"
-DINGTALK_ARM64_REDIRECT = "https://www.dingtalk.com/win/d/qd=linux_arm64"
+DINGTALK_BASE_URI = "https://dtapp-pub.dingtalk.com/dingtalk-desktop/xc_dingtalk_update/linux_deb/Release"
 WPS_LINUX_PAGE = "https://linux.wps.cn/"
 WPS_SECURITY_KEY = "7f8faaaa468174dc1c9cd62e5f218a5b"
 
@@ -67,38 +67,39 @@ def bump_feishu(ctx: BumpContext) -> str:
 
 
 def bump_dingtalk(ctx: BumpContext) -> str:
-    """Bump net-im/dingtalk using official amd64/arm64 Linux deb download redirects."""
+    """Bump net-im/dingtalk to the exact pinned target_ver from the official CDN."""
     old_ver, old_eb = require_latest_ebuild(ctx)
-    amd64_redirect = str(ctx.spec.detect.get("url") or DINGTALK_AMD64_REDIRECT)
-    arm64_redirect = (
-        amd64_redirect.replace("linux_amd64", "linux_arm64")
-        if "linux_amd64" in amd64_redirect
-        else DINGTALK_ARM64_REDIRECT
-    )
-
-    amd64_url = http_get_redirect_location(amd64_redirect)
-    arm64_url = http_get_redirect_location(arm64_redirect)
-
-    m_amd64 = re.search(r"com\.alibabainc\.dingtalk_([0-9]+(?:\.[0-9]+)+)_amd64\.deb$", amd64_url)
-    m_arm64 = re.search(r"com\.alibabainc\.dingtalk_([0-9]+(?:\.[0-9]+)+)_arm64\.deb$", arm64_url)
-    if not m_amd64 or not m_arm64:
-        raise BumpError(f"Unexpected DingTalk redirect URLs: amd64={amd64_url}, arm64={arm64_url}")
-
-    new_ver = m_amd64.group(1)
-    if m_arm64.group(1) != new_ver:
-        raise BumpSkip(f"DingTalk arm64 ({m_arm64.group(1)}) lags behind amd64 ({new_ver}); waiting for sync")
+    new_ver = ctx.target_ver
     if re.sub(r"-r[0-9]+$", "", old_ver) == new_ver:
         raise BumpSkip(f"{ctx.spec.pkg} already at {new_ver}")
 
+    eb_text = old_eb.read_text(encoding="utf-8")
+    base_m = re.search(r'^_BASE_URI="([^"]+)"', eb_text, re.M)
+    base_uri = (base_m.group(1) if base_m else DINGTALK_BASE_URI).rstrip("/")
+
     amd64_dist = f"com.alibabainc.{ctx.spec.pn}_{new_ver}_amd64.deb"
     arm64_dist = f"com.alibabainc.{ctx.spec.pn}_{new_ver}_arm64.deb"
+    amd64_url = f"{base_uri}/{amd64_dist}"
+    arm64_url = f"{base_uri}/{arm64_dist}"
+
+    # Verify amd64 exists first (so a yanked/deleted release fails closed as BumpError),
+    # then probe arm64 and gracefully skip if arm64 publishing lags behind amd64.
+    http_head(amd64_url)
+    try:
+        http_head(arm64_url)
+    except BumpError as exc:
+        cause = exc.__cause__
+        if (isinstance(cause, urllib.error.HTTPError) and cause.code == 404) or "HTTP Error 404" in str(exc):
+            raise BumpSkip(f"DingTalk arm64 ({new_ver}) not published yet; waiting for sync") from exc
+        raise
+
     amd64_dl = download_file(amd64_url, ctx.work / amd64_dist)
     arm64_dl = download_file(arm64_url, ctx.work / arm64_dist)
 
     commit_ebuild_bump(
         ctx,
         new_ver=new_ver,
-        new_eb_text=old_eb.read_text(encoding="utf-8"),
+        new_eb_text=eb_text,
         downloaded={amd64_dist: amd64_dl, arm64_dist: arm64_dl},
     )
     return new_ver

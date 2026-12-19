@@ -45,20 +45,19 @@ def _parse_utc(raw: Any) -> datetime.datetime | None:
     return _utc_now(dt)
 
 
-def load_cooldown_state(path: Path | None) -> dict[str, Any]:
-    """Load persisted cooldown first-seen state (fail-closed to empty state if missing/corrupt)."""
-    empty: dict[str, Any] = {"version": _COOLDOWN_STATE_VERSION, "seen": {}}
+def _load_valid_cooldown_state(path: Path | None) -> dict[str, Any] | None:
+    """Load and validate a persisted cooldown state file, returning None if missing or corrupt."""
     if path is None or not path.is_file():
-        return empty
+        return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return empty
+        return None
     if not isinstance(raw, dict):
-        return empty
+        return None
     raw_seen = raw.get("seen")
     if not isinstance(raw_seen, dict):
-        return empty
+        return None
     cleaned: dict[str, dict[str, Any]] = {}
     for pkg, entry in raw_seen.items():
         if not isinstance(pkg, str) or not isinstance(entry, dict):
@@ -77,15 +76,46 @@ def load_cooldown_state(path: Path | None) -> dict[str, Any]:
         first_seen = _parse_utc(entry.get("first_seen_at"))
         if isinstance(ver, str) and ver and first_seen is not None:
             cleaned[pkg] = {"version": ver, "first_seen_at": _format_utc(first_seen)}
-    return {"version": _COOLDOWN_STATE_VERSION, "seen": cleaned}
+    result: dict[str, Any] = {"version": _COOLDOWN_STATE_VERSION, "seen": cleaned}
+    updated_at = _parse_utc(raw.get("updated_at"))
+    if updated_at is not None:
+        result["updated_at"] = _format_utc(updated_at)
+    return result
+
+
+def load_cooldown_state(path: Path | None, *, backup_path: Path | None = None) -> dict[str, Any]:
+    """Load persisted cooldown first-seen state (fail-closed to empty state if missing/corrupt).
+
+    When both `path` and `backup_path` are valid, prefers the more recently updated snapshot so
+    an actions/cache LRU eviction or runner disk reset never silently zeroes out cooldown timers.
+    """
+    primary = _load_valid_cooldown_state(path)
+    backup = _load_valid_cooldown_state(backup_path)
+    if primary is None and backup is None:
+        return {"version": _COOLDOWN_STATE_VERSION, "seen": {}}
+    if primary is None:
+        assert backup is not None
+        return backup
+    if backup is None:
+        return primary
+    p_ts = _parse_utc(primary.get("updated_at"))
+    b_ts = _parse_utc(backup.get("updated_at"))
+    if b_ts is not None and (p_ts is None or b_ts > p_ts):
+        return backup
+    if p_ts is None and b_ts is None and not primary["seen"] and backup["seen"]:
+        return backup
+    return primary
 
 
 def save_cooldown_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, Any] = {
         "version": _COOLDOWN_STATE_VERSION,
         "seen": {k: state.get("seen", {})[k] for k in sorted(state.get("seen", {}))},
     }
+    updated_at = _parse_utc(state.get("updated_at"))
+    if updated_at is not None:
+        payload["updated_at"] = _format_utc(updated_at)
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp_path.replace(path)
@@ -118,14 +148,23 @@ def _is_mature_in_state(
     entry = state.get("seen", {}).get(pkg)
     if not isinstance(entry, dict):
         return False
+    spec = cfg.get_package(pkg)
     min_age = cfg.effective_min_age_days(pkg)
+    local_ver = get_local_version(cfg.repo_root, pkg, spec.strategy)
     raw_versions = entry.get("versions")
     if isinstance(raw_versions, dict):
-        return any(
-            (now_dt - dt).total_seconds() >= min_age * 86400
-            for dt in (_parse_utc(ts) for ts in raw_versions.values())
-            if dt is not None
-        )
+        for ver, ts in raw_versions.items():
+            dt = _parse_utc(ts)
+            if dt is None:
+                continue
+            if local_ver and version_key(ver) <= version_key(local_ver):
+                continue
+            if (now_dt - dt).total_seconds() >= min_age * 86400:
+                return True
+        return False
+    ver = entry.get("version")
+    if local_ver and isinstance(ver, str) and ver and version_key(ver) <= version_key(local_ver):
+        return False
     first_seen_dt = _parse_utc(entry.get("first_seen_at"))
     if first_seen_dt is None:
         return False
@@ -253,7 +292,7 @@ def apply_cooldown_filter(
                 }
             )
 
-    return ready, cooling_down, {"version": _COOLDOWN_STATE_VERSION, "seen": seen}
+    return ready, cooling_down, {"version": _COOLDOWN_STATE_VERSION, "updated_at": now_str, "seen": seen}
 
 
 def _parse_nvchecker_errors(stderr: str, default_pkg: str = "nvchecker") -> list[dict[str, str]]:
@@ -321,6 +360,7 @@ def detect_updates(
     throttle_failed: bool = False,
     skip_weekly: bool = False,
     cooldown_state_file: Path | None = None,
+    cooldown_backup_file: Path | None = None,
     ignore_cooldown: bool = False,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
@@ -331,7 +371,11 @@ def detect_updates(
     errors: list[dict[str, str]] = []
     zfs_alerts: list[dict[str, str]] = []
     now_dt = _utc_now(now)
-    cooldown_state = load_cooldown_state(cooldown_state_file) if cooldown_state_file is not None else None
+    cooldown_state = (
+        load_cooldown_state(cooldown_state_file, backup_path=cooldown_backup_file)
+        if cooldown_state_file is not None
+        else None
+    )
 
     woken_weekly_pkgs: set[str] = set()
 
@@ -352,7 +396,7 @@ def detect_updates(
         and (not only_pkg or pkg == only_pkg)
         and _cadence_active(pkg, spec)
     ]
-    checked_pkgs: set[str] = set(nv_pkgs)
+    resolved_pkgs: set[str] = set()
 
     if nv_pkgs:
         with tempfile.TemporaryDirectory(prefix="nvchecker-") as tmp:
@@ -388,6 +432,7 @@ def detect_updates(
                 local_ver = get_local_version(cfg.repo_root, pkg, spec.strategy)
                 if not upstream_ver or not local_ver:
                     continue
+                resolved_pkgs.add(pkg)
                 if version_key(upstream_ver) > version_key(local_ver):
                     updates.append(
                         {
@@ -407,9 +452,9 @@ def detect_updates(
             continue
         dtype = spec.detect.get("type", "none")
         if dtype not in ("none", "nvchecker"):
-            checked_pkgs.add(pkg)
             try:
                 found = run_custom_detect(cfg, spec)
+                resolved_pkgs.add(pkg)
                 if found:
                     local_ver, probe_tag = found
                     updates.append(
@@ -436,13 +481,18 @@ def detect_updates(
             cfg,
             updates,
             cooldown_state,
-            checked_pkgs=checked_pkgs,
+            checked_pkgs=resolved_pkgs,
             errored_pkgs=errored_pkgs,
             woken_weekly_pkgs=woken_weekly_pkgs,
             now=now_dt,
             ignore_cooldown=ignore_cooldown,
         )
         save_cooldown_state(cooldown_state_file, next_state)
+        if cooldown_backup_file is not None:
+            try:
+                save_cooldown_state(cooldown_backup_file, next_state)
+            except OSError:
+                pass
 
     if throttle_failed and updates:
         open_issues = fetch_open_failure_issues(cfg)

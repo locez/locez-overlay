@@ -47,9 +47,16 @@ def bump_pypi(ctx: BumpContext) -> None:
     pypi_pkg = ctx.spec.detect.get("pypi") or ctx.spec.pn
     pypi_norm = pypi_pkg.replace("-", "_")
     meta = json.loads(http_get_text(f"https://pypi.org/pypi/{pypi_pkg}/{ctx.target_ver}/json"))
+    info = meta.get("info") or {}
+    if info.get("yanked"):
+        reason = str(info.get("yanked_reason") or "yanked on PyPI").strip()
+        raise BumpError(f"PyPI release {pypi_pkg}=={ctx.target_ver} is yanked: {reason}")
     sdist = next((u for u in meta.get("urls", []) if u.get("packagetype") == "sdist"), None)
     if not sdist:
         raise BumpError(f"No sdist found on PyPI for {pypi_pkg}=={ctx.target_ver}")
+    if sdist.get("yanked"):
+        reason = str(sdist.get("yanked_reason") or "yanked on PyPI").strip()
+        raise BumpError(f"PyPI sdist for {pypi_pkg}=={ctx.target_ver} is yanked: {reason}")
     distname = sdist["filename"]
     if not distname.startswith((f"{pypi_pkg}-", f"{pypi_norm}-")):
         raise BumpError(f"Unexpected PyPI sdist filename: {distname}")

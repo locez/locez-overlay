@@ -67,10 +67,10 @@ from engine.pipeline import publish_repair_result, run_repair_pipeline
 from engine.plugins import PLUGINS, STRATEGIES, strategy_supports_pinned_target
 from engine.plugins.antigravity import bump_antigravity_cli
 from engine.plugins.base import BumpContext
-from engine.plugins.cn_apps import WPS_SECURITY_KEY, sign_wps_url
+from engine.plugins.cn_apps import WPS_SECURITY_KEY, bump_dingtalk, sign_wps_url
 from engine.plugins.rust import parse_crates_from_ebuild
-from engine.plugins.simple import bump_github_release
-from engine.plugins.tencent import QQ_SIGN_API_URL, bump_qqmusic, sign_tencent_qq_url
+from engine.plugins.simple import bump_github_release, bump_pypi
+from engine.plugins.tencent import QQ_SIGN_API_URL, bump_qqmusic, detect_wechat_update, sign_tencent_qq_url
 from engine.python_compat import (
     compute_target_compat,
     format_python_compat,
@@ -121,7 +121,18 @@ class TestSchemaAndConfig(unittest.TestCase):
         self.assertEqual(self.cfg.detect.default_min_age_days, 7)
         self.assertEqual(self.cfg.effective_min_age_days("sys-kernel/xanmod-sources"), 3)
         self.assertEqual(self.cfg.effective_min_age_days("sys-kernel/cachyos-sources"), 3)
+        self.assertEqual(self.cfg.effective_min_age_days("dev-util/antigravity-cli"), 0)
         self.assertEqual(self.cfg.effective_min_age_days("net-im/tencent-qq"), 7)
+        self.assertEqual(self.cfg.packages["dev-util/grok-cli"].cadence, "weekly")
+        for snap_pkg in (
+            "dev-util/grok-cli",
+            "dev-util/magpie-bin",
+            "net-im/dingtalk",
+            "sci-ml/llama-cpp",
+            "sys-kernel/xanmod-sources",
+            "sys-kernel/cachyos-sources",
+        ):
+            self.assertEqual(self.cfg.packages[snap_pkg].cooldown_mode, "snapshot")
         self.assertGreaterEqual(len(self.cfg.packages), 19)
         for pkg, spec in self.cfg.packages.items():
             if spec.strategy:
@@ -1739,14 +1750,133 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
                 persisted_vers = load_cooldown_state(snap_state)["seen"]["sci-ml/fast"]["versions"]
                 self.assertEqual(set(persisted_vers), {"0_pre100", "0_pre180"})
 
-                # After bumping locally to 0_pre100, Mon W3 releases 0_pre180 and prunes 0_pre100
+                # After bumping locally to 0_pre100, Wed W2 (skip_weekly=True) MUST NOT wake up again
+                # because 0_pre100 is no longer > local_ver and 0_pre180 is still immature.
                 (root / "sci-ml" / "fast" / "fast-0_pre100.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+                wed2 = datetime.datetime(2026, 12, 16, 2, 5, 0, tzinfo=datetime.timezone.utc)
+                sr_wed = detect_updates(snap_cfg, skip_weekly=True, cooldown_state_file=snap_state, now=wed2)
+                self.assertEqual(sr_wed["updates"], [])
+                self.assertEqual(sr_wed["cooling_down"], [])
+
+                # Mon W3 releases 0_pre180 and prunes 0_pre100
                 fast_ver["sci-ml/fast"] = "0_pre260"
                 mon3 = datetime.datetime(2026, 12, 21, 2, 5, 0, tzinfo=datetime.timezone.utc)
                 sr4 = detect_updates(snap_cfg, only_pkg="sci-ml/fast", cooldown_state_file=snap_state, now=mon3)
                 self.assertEqual([(u["pkg"], u["upstream_ver"]) for u in sr4["updates"]], [("sci-ml/fast", "0_pre180")])
                 persisted_vers3 = load_cooldown_state(snap_state)["seen"]["sci-ml/fast"]["versions"]
                 self.assertEqual(set(persisted_vers3), {"0_pre180", "0_pre260"})
+
+                # Silent nvchecker miss (no version returned, no [E ...] stderr) must NOT prune persisted state
+                def fake_empty_nv(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                    conf = Path(cmd[cmd.index("-c") + 1])
+                    new_json = Path(tomllib.loads(conf.read_text(encoding="utf-8"))["__config__"]["newver"])
+                    new_json.write_text(json.dumps({"version": 2, "data": {}}), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with patch("engine.detect.run", side_effect=fake_empty_nv):
+                    detect_updates(snap_cfg, only_pkg="sci-ml/fast", cooldown_state_file=snap_state, now=mon3)
+                self.assertEqual(
+                    set(load_cooldown_state(snap_state)["seen"]["sci-ml/fast"]["versions"]),
+                    {"0_pre180", "0_pre260"},
+                )
+
+                # Backup state recovers seamlessly if primary actions/cache state is evicted
+                backup_state = root / "backup-state.json"
+                detect_updates(
+                    snap_cfg,
+                    only_pkg="sci-ml/fast",
+                    cooldown_state_file=snap_state,
+                    cooldown_backup_file=backup_state,
+                    now=mon3,
+                )
+                snap_state.unlink()
+                recovered = load_cooldown_state(snap_state, backup_path=backup_state)
+                self.assertEqual(set(recovered["seen"]["sci-ml/fast"]["versions"]), {"0_pre180", "0_pre260"})
+
+    def test_pinned_dingtalk_yanked_pypi_and_wechat_missing_length(self) -> None:
+        from unittest.mock import patch
+
+        base_cfg = load_config(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Pinned DingTalk: arm64 404 skips gracefully, amd64 404 fails closed, both present bumps exact target_ver
+            dt_dir = root / "net-im" / "dingtalk"
+            dt_dir.mkdir(parents=True)
+            (dt_dir / "dingtalk-9.0.0.1.ebuild").write_text(
+                'EAPI=8\n_BASE_URI="https://cdn.example.invalid/Release"\n', encoding="utf-8"
+            )
+            (dt_dir / "Manifest").write_text("", encoding="utf-8")
+            dt_spec = PackageSpec(pkg="net-im/dingtalk", strategy="dingtalk", cooldown_mode="snapshot")
+            dt_cfg = AutomationConfig(
+                repo_root=root,
+                overlay=base_cfg.overlay,
+                build=base_cfg.build,
+                notify=base_cfg.notify,
+                ai_repair=base_cfg.ai_repair,
+                packages={"net-im/dingtalk": dt_spec},
+            )
+            dt_ctx = BumpContext(cfg=dt_cfg, spec=dt_spec, target_ver="9.0.0.2", work=root / "work-dt")
+            dt_ctx.work.mkdir()
+
+            def head_arm64_missing(url: str) -> dict[str, str]:
+                if url.endswith("_arm64.deb"):
+                    raise BumpError(f"HTTP HEAD failed for {url}: HTTP Error 404: Not Found")
+                return {"content-length": "10"}
+
+            with patch("engine.plugins.cn_apps.http_head", side_effect=head_arm64_missing):
+                with self.assertRaises(BumpSkip):
+                    bump_dingtalk(dt_ctx)
+
+            with patch(
+                "engine.plugins.cn_apps.http_head",
+                side_effect=BumpError("HTTP HEAD failed: HTTP Error 404: Not Found"),
+            ):
+                with self.assertRaises(BumpError):
+                    bump_dingtalk(dt_ctx)
+
+            def fake_dl(url: str, dest: Path) -> Path:
+                dest.write_bytes(url.encode("utf-8"))
+                return dest
+
+            with (
+                patch("engine.plugins.cn_apps.http_head", return_value={"content-length": "10"}),
+                patch("engine.plugins.cn_apps.download_file", side_effect=fake_dl),
+            ):
+                self.assertEqual(bump_dingtalk(dt_ctx), "9.0.0.2")
+            self.assertTrue((dt_dir / "dingtalk-9.0.0.2.ebuild").is_file())
+
+            # 2. PyPI yanked release must be rejected before downloading sdist
+            py_dir = root / "dev-python" / "demo"
+            py_dir.mkdir(parents=True)
+            (py_dir / "demo-1.0.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+            py_spec = PackageSpec(
+                pkg="dev-python/demo",
+                detect={"type": "nvchecker", "source": "pypi", "pypi": "demo"},
+                strategy="pypi",
+            )
+            py_ctx = BumpContext(cfg=dt_cfg, spec=py_spec, target_ver="1.1", work=root / "work-py")
+            py_ctx.work.mkdir()
+            yanked_payload = json.dumps(
+                {
+                    "info": {"yanked": True, "yanked_reason": "compromised"},
+                    "urls": [{"packagetype": "sdist", "filename": "demo-1.1.tar.gz", "url": "https://example.invalid/a.tar.gz"}],
+                }
+            )
+            with patch("engine.plugins.simple.http_get_text", return_value=yanked_payload):
+                with self.assertRaises(BumpError) as py_err:
+                    bump_pypi(py_ctx)
+            self.assertIn("yanked", str(py_err.exception))
+
+            # 3. WeChat HEAD without Content-Length raises BumpError (preserving cooldown state)
+            wc_dir = root / "net-im" / "wechat"
+            wc_dir.mkdir(parents=True)
+            (wc_dir / "wechat-4.1.0.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+            (wc_dir / "Manifest").write_text("DIST wechat-4.1.0_x86_64.deb 12345 BLAKE2B 00 SHA512 00\n", encoding="utf-8")
+            wc_spec = PackageSpec(pkg="net-im/wechat", detect={"type": "wechat-head"}, strategy="wechat")
+            with patch("engine.plugins.tencent.http_head", return_value={}):
+                with self.assertRaises(BumpError):
+                    detect_wechat_update(dt_cfg, wc_spec)
 
     def test_cli_config_info_and_live_packages(self) -> None:
         info = json.loads(

@@ -2,7 +2,7 @@ name: Auto-Bump Packages
 
 on:
   schedule:
-    - cron: "0 2 * * *" # Daily at 02:00 UTC
+    - cron: "23 2 * * *" # Daily at 02:23 UTC (off top-of-hour to minimize cron jitter)
   workflow_dispatch:
     inputs:
       package:
@@ -63,6 +63,10 @@ jobs:
         run: |
           COOLDOWN_STATE="${{ runner.temp }}/cooldown-state.json"
           ARGS=(detect --cooldown-state "$COOLDOWN_STATE" --result-file "${{ runner.temp }}/detect.json")
+          COOLDOWN_BACKUP_DIR="${GENTOO_CI_CACHE_DIR:-/work/gentoo-ci-cache}"
+          if [ -d "$COOLDOWN_BACKUP_DIR" ] && [ -w "$COOLDOWN_BACKUP_DIR" ]; then
+            ARGS+=(--cooldown-backup "${COOLDOWN_BACKUP_DIR}/autobump-cooldown-state.json")
+          fi
           if [ "$IGNORE_COOLDOWN" = "true" ]; then
             ARGS+=(--ignore-cooldown)
           fi

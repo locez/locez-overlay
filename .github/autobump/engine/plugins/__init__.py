@@ -43,7 +43,7 @@ PLUGINS: dict[str, StrategyPlugin] = {
     "qqmusic": StrategyPlugin(bump=bump_qqmusic),
     "wechat": StrategyPlugin(bump=bump_wechat, detect_type="wechat-head", detect=detect_wechat_update),
     "feishu": StrategyPlugin(bump=bump_feishu),
-    "dingtalk": StrategyPlugin(bump=bump_dingtalk),
+    "dingtalk": StrategyPlugin(bump=bump_dingtalk, supports_pinned_target=True),
     "wps-office": StrategyPlugin(bump=bump_wps_office),
     "go-vendor": StrategyPlugin(bump=bump_go_vendor, supports_pinned_target=True),
     "rust-vendor": StrategyPlugin(bump=bump_rust_vendor, supports_pinned_target=True),
