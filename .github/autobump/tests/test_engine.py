@@ -308,6 +308,23 @@ class TestBuilderScripts(unittest.TestCase):
             spath.write_text(script, encoding="utf-8")
             subprocess.run(["bash", "-n", str(spath)], check=True)
 
+    def test_smoke_block_strips_usr_local_path_and_exports_pkg_ver(self) -> None:
+        cfg = load_config(REPO_ROOT)
+        spec = cfg.packages["dev-util/merry-bin"]
+        script = render_container_test_script(
+            cfg, spec, atom="=dev-util/merry-bin-0.2.0-r1", log_dir="/build-logs"
+        )
+        self.assertIn("export CI_PKG_ATOM==dev-util/merry-bin-0.2.0-r1", script)
+        self.assertIn("export CI_PKG_PV=0.2.0", script)
+        smoke_section = script.split("=== [smoke_test] dev-util/merry-bin ==='", 1)[1].split("bash /overlay/", 1)[0]
+        probe = f"set -euo pipefail\n{smoke_section}\nprintf '%s|%s|%s' \"$PATH\" \"$CI_PKG_ATOM\" \"$CI_PKG_PV\"\n)\n"
+        env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/local/bin/:/usr/sbin:/usr/bin:/sbin:/bin:/opt/bin"}
+        proc = subprocess.run(["bash", "-c", probe], env=env, text=True, capture_output=True, check=True)
+        self.assertEqual(
+            proc.stdout,
+            "/usr/sbin:/usr/bin:/sbin:/bin:/opt/bin|=dev-util/merry-bin-0.2.0-r1|0.2.0",
+        )
+
     def test_smoke_scripts_valid_bash(self) -> None:
         smoke_dir = REPO_ROOT / ".github" / "smoke"
         scripts = sorted(smoke_dir.rglob("*.sh"))

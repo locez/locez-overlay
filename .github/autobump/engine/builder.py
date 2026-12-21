@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from typing import Any
 
@@ -137,6 +138,7 @@ def _render_smoke_block(
     overlay_mount: str,
     emerge_common_opts: str,
     *,
+    atom: str = "",
     python_target: str = "",
 ) -> list[str]:
     if not spec.smoke_test_script:
@@ -146,6 +148,26 @@ def _render_smoke_block(
         extra = " ".join(shlex.quote(p) for p in spec.build.extra_pkgs)
         block.append(f"emerge {emerge_common_opts} {extra}")
     block.append("(")
+    # Exclude /usr/local/{bin,sbin} so pre-baked CI tools cannot shadow emerged /usr/bin binaries.
+    block.extend(
+        [
+            '  _clean_path=""',
+            '  IFS=":" read -ra _path_parts <<< "${PATH:-}"',
+            '  for _p in "${_path_parts[@]}"; do',
+            '    if [[ -z "${_p}" || "${_p%/}" == "/usr/local/bin" || "${_p%/}" == "/usr/local/sbin" ]]; then continue; fi',
+            '    _clean_path="${_clean_path:+${_clean_path}:}${_p}"',
+            "  done",
+            '  export PATH="${_clean_path:-/usr/sbin:/usr/bin:/sbin:/bin}"',
+            "  hash -r",
+        ]
+    )
+    if atom:
+        block.append(f"  export CI_PKG_ATOM={shlex.quote(atom)}")
+        prefix = f"={spec.pkg}-"
+        if atom.startswith(prefix):
+            pkg_pv = re.sub(r"-r[0-9]+$", "", atom[len(prefix) :])
+            if pkg_pv:
+                block.append(f"  export CI_PKG_PV={shlex.quote(pkg_pv)}")
     if python_target and python_target.startswith("python"):
         # Point Gentoo python-exec (/usr/bin/python3) to the target interpreter being validated.
         py_exe = python_target.replace("_", ".")
@@ -479,7 +501,7 @@ def render_container_test_script(
             f"echo '=== [{mode}] Installing dependencies & building {atom} ==='",
             f"emerge {emerge_common_opts} --autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y {shlex.quote(atom)}",
         ]
-        lines += _render_smoke_block(spec, overlay_mount, emerge_common_opts, python_target=python_target)
+        lines += _render_smoke_block(spec, overlay_mount, emerge_common_opts, atom=atom, python_target=python_target)
     elif mode == "kernel-sources":
         for idx, flags in enumerate(use_sets, 1):
             flag_str = " ".join(flags)
@@ -488,7 +510,7 @@ def render_container_test_script(
                 f"echo {shlex.quote(pkg + ' ' + flag_str)} > /etc/portage/package.use/target",
                 f"emerge {emerge_common_opts} --autounmask=y --autounmask-use=y --autounmask-write=y --autounmask-continue=y {shlex.quote(atom)}",
             ]
-            lines += _render_smoke_block(spec, overlay_mount, emerge_common_opts)
+            lines += _render_smoke_block(spec, overlay_mount, emerge_common_opts, atom=atom)
             if spec.build.check_kconfig:
                 lines += [
                     "KDIR=$(ls -dt /usr/src/linux-* | head -n1)",
