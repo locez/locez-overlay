@@ -331,6 +331,11 @@ class TestBuilderScripts(unittest.TestCase):
         self.assertGreaterEqual(len(scripts), 1)
         for s in scripts:
             subprocess.run(["bash", "-n", str(s)], check=True)
+            self.assertNotRegex(
+                s.read_text(encoding="utf-8"),
+                r'command -v\s+\S+"\s*=\s*"?/(?:usr/)?bin/',
+                f"{s}: use '-ef /usr/bin/<bin>' instead of string '=' so Gentoo merged-usr (/usr/sbin -> bin) works",
+            )
 
 
 class TestRetentionAndKernelHelpers(unittest.TestCase):

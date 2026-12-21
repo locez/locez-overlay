@@ -2,7 +2,7 @@
 set -euo pipefail
 SHARED_DIR="$(dirname "${BASH_SOURCE[0]}")/../_shared"
 bash "${SHARED_DIR}/check-elf.sh" /usr/bin/merry
-test "$(command -v merry)" = "/usr/bin/merry"
+test "$(command -v merry)" -ef /usr/bin/merry
 ver_out="$(/usr/bin/merry --version)"
 echo "${ver_out}"
 if [[ -n "${CI_PKG_PV:-}" && "${CI_PKG_PV}" != "9999" ]]; then
