@@ -191,6 +191,13 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin", use = ["bwrap"] }
 
+[packages."net-misc/tssh"]
+detect = { type = "nvchecker", source = "github", github = "trzsz/trzsz-ssh", use_latest_release = true, prefix = "v" }
+strategy = { type = "go-vendor", build_target = "./cmd/tssh" }
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-full", test = true }
+
 [packages."net-misc/tsshd"]
 detect = { type = "nvchecker", source = "github", github = "trzsz/tsshd", use_latest_release = true, prefix = "v" }
 strategy = { type = "go-vendor", build_target = "./cmd/tsshd" }
