@@ -386,55 +386,13 @@ jobs:
           ref: ${{ needs.plan.outputs.branch }}
           fetch-depth: 0
 
-      - name: Verify AI patch on complementary arch in Gentoo stage3
-        id: verify
-        timeout-minutes: 75
-        continue-on-error: true
-        uses: ./.github/actions/gentoo-build-test
+      - name: Verify AI patch on complementary arch
+        uses: ./.github/actions/cross-arch-verify
         with:
           package: ${{ needs.plan.outputs.pkg }}
+          slug: ${{ needs.plan.outputs.slug }}
+          arch: ${{ needs.repair.outputs.other_arch }}
+          pr-num: ${{ needs.repair.outputs.pr_num }}
           live: ${{ needs.plan.outputs.live }}
           python-target: ${{ needs.plan.outputs.python_target }}
-          log-dir: ${{ runner.temp }}/cross-arch-logs
-          timeout-minutes: "65"
-
-      - name: Upload cross-arch failure logs
-        if: always() && steps.verify.outcome != 'success'
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: cross-arch-logs-${{ needs.plan.outputs.slug }}-${{ needs.repair.outputs.other_arch }}
-          path: ${{ runner.temp }}/cross-arch-logs
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Comment cross-arch verification result on Draft PR
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          OTHER="${{ needs.repair.outputs.other_arch }}"
-          if [ "${{ steps.verify.outcome }}" = "success" ]; then
-            gh pr comment "${{ needs.repair.outputs.pr_num }}" --body "✅ Cross-arch Gentoo \`stage3\` verification passed on \`${OTHER}\` (${RUN_URL}). Both architectures are now verified."
-          else
-            COMMENT_FILE="${{ runner.temp }}/cross-arch-fail.md"
-            {
-              echo "⚠️ Cross-arch Gentoo \`stage3\` verification **failed** on \`${OTHER}\` (${RUN_URL}). Reply with \`/ai-fix --arch ${OTHER}\` to iterate on this PR."
-              for LOG_CAND in "${{ runner.temp }}/cross-arch-logs/patch-rejects.log" "${{ runner.temp }}/cross-arch-logs/build.log" "${{ runner.temp }}/cross-arch-logs/console.log"; do
-                if [ -s "$LOG_CAND" ]; then
-                  echo ""
-                  echo "<details>"
-                  echo "<summary>Cross-arch failure excerpt (\`$(basename "$LOG_CAND")\`)</summary>"
-                  echo ""
-                  echo '```text'
-                  tail -n 120 "$LOG_CAND"
-                  echo '```'
-                  echo "</details>"
-                  break
-                fi
-              done
-            } > "$COMMENT_FILE"
-            gh pr comment "${{ needs.repair.outputs.pr_num }}" --body-file "$COMMENT_FILE"
-            exit 1
-          fi
+          github-token: ${{ secrets.GITHUB_TOKEN }}

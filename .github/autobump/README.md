@@ -38,7 +38,8 @@ metadata/autobump.toml + .github/smoke/<cat>/<pn>.sh   (Declarative SSOT)
         ▼
 .github/actions/                                        (Thin GitHub Actions wrappers)
   ├── gentoo-build-test/ Thin `actions/cache` wrapper delegating to `main.py ci-build` (`GentooSandbox`)
-  └── ai-repair-flow/    Process-isolated wrapper delegating to `ci-repair-run` (AI secrets) & `ci-repair-publish` (GH/TG secrets)
+  ├── ai-repair-flow/    Process-isolated wrapper delegating to `ci-repair-run` (AI secrets) & `ci-repair-publish` (GH/TG secrets)
+  └── cross-arch-verify/ Shared complementary-arch `stage3` verifier & PR comment reporter for AI Draft PRs
         │
         ▼
 .github/workflows/                                      (Thin event triggers & runner routing)
