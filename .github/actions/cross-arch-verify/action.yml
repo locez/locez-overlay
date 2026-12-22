@@ -1,0 +1,87 @@
+name: "Cross-Arch AI Draft PR Verification"
+description: "Verify an AI repair Draft PR on its complementary architecture in Gentoo stage3 and comment results on the PR"
+
+inputs:
+  package:
+    description: "Package atom (category/name)"
+    required: true
+  slug:
+    description: "Artifact-safe package slug (category-name)"
+    required: true
+  arch:
+    description: "Complementary architecture being verified (x64 or arm64)"
+    required: true
+  pr-num:
+    description: "Draft PR number to post verification results on"
+    required: true
+  live:
+    description: "Build 9999 live ebuild"
+    required: false
+    default: "false"
+  python-target:
+    description: "Optional extra PYTHON_TARGETS impl to test (e.g. python3_15)"
+    required: false
+    default: ""
+  timeout-minutes:
+    description: "Inner container execution timeout in minutes"
+    required: false
+    default: "65"
+  github-token:
+    description: "GitHub token for posting verification comments on the Draft PR"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Verify AI patch on complementary arch in Gentoo stage3
+      id: verify
+      continue-on-error: true
+      uses: ./.github/actions/gentoo-build-test
+      with:
+        package: ${{ inputs.package }}
+        live: ${{ inputs.live }}
+        python-target: ${{ inputs.python-target }}
+        log-dir: ${{ runner.temp }}/cross-arch-logs
+        timeout-minutes: ${{ inputs.timeout-minutes }}
+
+    - name: Upload cross-arch failure logs
+      if: always() && steps.verify.outcome != 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: cross-arch-logs-${{ inputs.slug }}-${{ inputs.arch }}
+        path: ${{ runner.temp }}/cross-arch-logs
+        if-no-files-found: ignore
+        retention-days: 7
+
+    - name: Comment cross-arch verification result on Draft PR
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        OTHER="${{ inputs.arch }}"
+        if [ "${{ steps.verify.outcome }}" = "success" ]; then
+          gh pr comment "${{ inputs.pr-num }}" --body "✅ Cross-arch Gentoo \`stage3\` verification passed on \`${OTHER}\` (${RUN_URL}). Both architectures are now verified."
+        else
+          COMMENT_FILE="${{ runner.temp }}/cross-arch-fail.md"
+          {
+            echo "⚠️ Cross-arch Gentoo \`stage3\` verification **failed** on \`${OTHER}\` (${RUN_URL}). Reply with \`/ai-fix --arch ${OTHER}\` to iterate on this PR."
+            for LOG_CAND in "${{ runner.temp }}/cross-arch-logs/patch-rejects.log" "${{ runner.temp }}/cross-arch-logs/build.log" "${{ runner.temp }}/cross-arch-logs/console.log"; do
+              if [ -s "$LOG_CAND" ]; then
+                echo ""
+                echo "<details>"
+                echo "<summary>Cross-arch failure excerpt (\`$(basename "$LOG_CAND")\`)</summary>"
+                echo ""
+                echo '```text'
+                tail -n 120 "$LOG_CAND"
+                echo '```'
+                echo "</details>"
+                break
+              fi
+            done
+          } > "$COMMENT_FILE"
+          gh pr comment "${{ inputs.pr-num }}" --body-file "$COMMENT_FILE"
+          exit 1
+        fi

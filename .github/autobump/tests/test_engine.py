@@ -962,6 +962,20 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             "SECURITY (ai-repair.yml): PR /ai-fix on self-hosted runners MUST reject cross-repository fork PRs "
             "before checking out the PR branch.",
         )
+        self.assertIn(
+            "./.github/actions/cross-arch-verify",
+            ai_repair_yml,
+            "ARCHITECTURE (ai-repair.yml): Share cross-arch verification via ./.github/actions/cross-arch-verify.",
+        )
+        autobump_pkg_yml = (workflows_dir / "_autobump-package.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "./.github/actions/cross-arch-verify",
+            autobump_pkg_yml,
+            "ARCHITECTURE (_autobump-package.yml): Verify automatic AI Draft PRs on complementary arches via "
+            "./.github/actions/cross-arch-verify.",
+        )
+        cross_arch_action = (REPO_ROOT / ".github" / "actions" / "cross-arch-verify" / "action.yml").read_text(encoding="utf-8")
+        self.assertNotIn("locez", cross_arch_action.lower(), "ARCHITECTURE: cross-arch-verify action must remain overlay-agnostic")
 
         build_deps_yml = (workflows_dir / "build-deps.yml").read_text(encoding="utf-8")
         self.assertNotIn(
@@ -2224,15 +2238,11 @@ build = { mode = "emerge-full" }
 
         payloads = {
             "linux_amd64": b"amd64-glibc-tar",
-            "linux_amd64_musl": b"amd64-musl-tar",
             "linux_arm64": b"arm64-glibc-tar",
-            "linux_arm64_musl": b"arm64-musl-tar",
         }
         url_paths = {
             "linux_amd64": "linux-x64/cli_linux_x64.tar.gz",
-            "linux_amd64_musl": "linux-x64-musl/cli_linux_x64_musl.tar.gz",
             "linux_arm64": "linux-arm/cli_linux_arm64.tar.gz",
-            "linux_arm64_musl": "linux-arm-musl/cli_linux_arm64_musl.tar.gz",
         }
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2257,8 +2267,11 @@ build = { mode = "emerge-full" }
                 packages={"dev-util/antigravity-cli": spec},
             )
 
+            fetched_urls: list[str] = []
+
             def make_http_get(versions: dict[str, str], build_id: str = "2222222222222222", bad_sha: bool = False):
                 def _get(url: str) -> str:
+                    fetched_urls.append(url)
                     plat = url.rsplit("/", 1)[-1].removesuffix(".json")
                     ver = versions[plat]
                     sha = ("0" * 128) if bad_sha else hashlib.sha512(payloads[plat]).hexdigest()
@@ -2301,9 +2314,10 @@ build = { mode = "emerge-full" }
             ):
                 bump_antigravity_cli(BumpContext(cfg=cfg, spec=spec, target_ver="1.5.21", work=work2))
 
-            # 3. Happy path updates MY_BUILD_ID, replaces ebuild, and writes all 4 Manifest entries
+            # 3. Happy path updates MY_BUILD_ID, replaces ebuild, and writes both glibc Manifest entries only
             work3 = root / "work3"
             work3.mkdir()
+            fetched_urls.clear()
             with (
                 patch("engine.plugins.antigravity.http_get_text", side_effect=make_http_get(all_new)),
                 patch("engine.plugins.antigravity.download_file", side_effect=fake_download),
@@ -2315,9 +2329,11 @@ build = { mode = "emerge-full" }
             new_eb = pdir / "antigravity-cli-1.5.21.ebuild"
             self.assertTrue(new_eb.is_file())
             self.assertIn('MY_BUILD_ID="2222222222222222"', new_eb.read_text(encoding="utf-8"))
+            self.assertFalse(any("musl" in u for u in fetched_urls))
             manifest = (pdir / "Manifest").read_text(encoding="utf-8")
-            for suffix in ("amd64-glibc", "amd64-musl", "arm64-glibc", "arm64-musl"):
+            for suffix in ("amd64-glibc", "arm64-glibc"):
                 self.assertIn(f"DIST antigravity-cli-1.5.21-{suffix}.tar.gz ", manifest)
+            self.assertNotIn("musl", manifest)
 
     def test_parse_zig_zon_and_vendor_zig_deps(self) -> None:
         import tarfile

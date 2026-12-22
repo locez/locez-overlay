@@ -1,4 +1,4 @@
-"""Strategy for Google Antigravity CLI (multi-arch glibc + musl JSON manifests)."""
+"""Strategy for Google Antigravity CLI (multi-arch glibc JSON manifests)."""
 
 from __future__ import annotations
 
@@ -16,9 +16,7 @@ ANTIGRAVITY_CLI_MANIFEST_BASE = (
 
 _PLATFORMS: tuple[tuple[str, str], ...] = (
     ("linux_amd64", "amd64-glibc"),
-    ("linux_amd64_musl", "amd64-musl"),
     ("linux_arm64", "arm64-glibc"),
-    ("linux_arm64_musl", "arm64-musl"),
 )
 
 
@@ -40,7 +38,7 @@ def _manifest_base_from_detect(detect_url: str) -> str:
 
 
 def bump_antigravity_cli(ctx: BumpContext) -> str:
-    """Bump Antigravity CLI using its official Linux amd64/arm64 glibc+musl JSON manifests."""
+    """Bump Antigravity CLI using its official Linux amd64/arm64 glibc JSON manifests."""
     old_ver, old_eb = require_latest_ebuild(ctx)
     base_url = _manifest_base_from_detect(str(ctx.spec.detect.get("url") or ""))
 

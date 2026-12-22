@@ -39,6 +39,9 @@ jobs:
       branch: ${{ steps.pr.outputs.branch }}
       target_ver: ${{ steps.bump.outputs.target_ver }}
       policy: ${{ steps.bump.outputs.policy }}
+      ai_pr_num: ${{ steps.ai_repair.outputs.pr-num }}
+      ai_branch: ai-fix/${{ inputs.slug }}
+      ai_needs_arm64: ${{ steps.ai_cross_arch.outputs.needs_arm64 }}
 
     steps:
       - uses: actions/checkout@v7
@@ -257,6 +260,7 @@ jobs:
           retention-days: 14
 
       - name: Attempt pluggable AI repair (Draft PR only, never auto-merge)
+        id: ai_repair
         if: "!cancelled() && steps.on_fail.outcome == 'success'"
         uses: ./.github/actions/ai-repair-flow
         with:
@@ -301,6 +305,14 @@ jobs:
           telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
 
+      - name: Check whether AI Draft PR needs ARM64 cross-arch verification
+        id: ai_cross_arch
+        if: "!cancelled() && steps.ai_repair.outputs.pr-num != ''"
+        run: |
+          set -euo pipefail
+          NEEDS_ARM64=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py package-arches --pkg "${{ inputs.pkg }}" | jq -r '.arches | index("arm64") != null')
+          echo "needs_arm64=${NEEDS_ARM64}" >> "$GITHUB_OUTPUT"
+
       - name: Mark failed job
         if: steps.on_fail.outcome == 'success'
         run: exit 1
@@ -311,6 +323,10 @@ jobs:
     if: needs.bump-and-verify-x64.outputs.ready_for_arm64 == 'true'
     runs-on: [self-hosted, Linux, ARM64]
     timeout-minutes: 150
+    outputs:
+      ai_pr_num: ${{ steps.arm64_ai_repair.outputs.pr-num }}
+      ai_branch: ai-fix/${{ inputs.slug }}-arm64
+      ai_needs_x64: ${{ steps.arm64_ai_cross_arch.outputs.needs_x64 }}
 
     steps:
       - name: Checkout bumped PR branch on ARM64 runner
@@ -413,6 +429,7 @@ jobs:
           retention-days: 14
 
       - name: Attempt ARM64 AI repair (Draft PR only, never auto-merge)
+        id: arm64_ai_repair
         if: "!cancelled() && steps.arm64_fail.outcome == 'success'"
         uses: ./.github/actions/ai-repair-flow
         with:
@@ -456,6 +473,60 @@ jobs:
           telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
 
+      - name: Check whether ARM64 AI Draft PR needs X64 cross-arch verification
+        id: arm64_ai_cross_arch
+        if: "!cancelled() && steps.arm64_ai_repair.outputs.pr-num != ''"
+        run: |
+          set -euo pipefail
+          NEEDS_X64=$(PYTHONDONTWRITEBYTECODE=1 python3 .github/autobump/main.py package-arches --pkg "${{ inputs.pkg }}" | jq -r '.arches | index("x64") != null')
+          echo "needs_x64=${NEEDS_X64}" >> "$GITHUB_OUTPUT"
+
       - name: Mark failed ARM64 job
         if: always() && steps.arm64_build.outcome != 'success' && steps.arm64_build.outcome != 'skipped'
         run: exit 1
+
+  verify-ai-pr-arm64:
+    name: ai-cross-arch (${{ inputs.pkg }}, arm64)
+    needs: bump-and-verify-x64
+    if: always() && !cancelled() && needs.bump-and-verify-x64.outputs.ai_pr_num != '' && needs.bump-and-verify-x64.outputs.ai_needs_arm64 == 'true'
+    runs-on: [self-hosted, Linux, ARM64]
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout AI Draft PR branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump-and-verify-x64.outputs.ai_branch }}
+          fetch-depth: 0
+
+      - name: Verify AI Draft PR on ARM64
+        uses: ./.github/actions/cross-arch-verify
+        with:
+          package: ${{ inputs.pkg }}
+          slug: ${{ inputs.slug }}
+          arch: arm64
+          pr-num: ${{ needs.bump-and-verify-x64.outputs.ai_pr_num }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  verify-ai-pr-x64:
+    name: ai-cross-arch (${{ inputs.pkg }}, x64)
+    needs: verify-arm64-and-merge
+    if: always() && !cancelled() && needs.verify-arm64-and-merge.outputs.ai_pr_num != '' && needs.verify-arm64-and-merge.outputs.ai_needs_x64 == 'true'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout ARM64 AI Draft PR branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify-arm64-and-merge.outputs.ai_branch }}
+          fetch-depth: 0
+
+      - name: Verify ARM64 AI Draft PR on X64
+        uses: ./.github/actions/cross-arch-verify
+        with:
+          package: ${{ inputs.pkg }}
+          slug: ${{ inputs.slug }}
+          arch: x64
+          pr-num: ${{ needs.verify-arm64-and-merge.outputs.ai_pr_num }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
