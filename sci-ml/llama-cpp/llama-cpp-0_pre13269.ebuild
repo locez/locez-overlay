@@ -101,22 +101,29 @@ CDEPEND="
 		wmma? ( >=sci-libs/rocWMMA-${ROCM_VERSION}:= )
 	)
 	cuda? ( dev-util/nvidia-cuda-toolkit:= )
+	vulkan? (
+		>=media-libs/shaderc-2026.4
+		media-libs/vulkan-loader
+	)
 "
 DEPEND="${CDEPEND}
 	opencl? ( dev-util/opencl-headers )
 	vulkan? (
-		dev-util/spirv-headers
+		>=dev-util/spirv-headers-1.4.363.0
 		dev-util/vulkan-headers
 	)
 "
 RDEPEND="${CDEPEND}
 	opencl? ( dev-libs/opencl-icd-loader )
-	vulkan? ( media-libs/vulkan-loader )
 "
 BDEPEND="
 	opencl? ( ${PYTHON_DEPS} )
-	vulkan? ( media-libs/shaderc )
+	vulkan? ( virtual/pkgconfig )
 "
+
+PATCHES=(
+	"${FILESDIR}/llama-cpp-system-shaderc.patch"
+)
 
 llama_cpp_normalize_cuda_arch_entry() {
 	local entry="${1//[[:space:]]/}"
@@ -538,6 +545,12 @@ src_configure() {
 			-DGGML_HIP=ON
 			-DGGML_HIP_GRAPHS=ON
 			-DGGML_HIP_ROCWMMA_FATTN="$(usex wmma)"
+		)
+	fi
+
+	if use vulkan; then
+		mycmakeargs+=(
+			-DGGML_VULKAN_SYSTEM_SHADERC=ON
 		)
 	fi
 

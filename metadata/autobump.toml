@@ -287,7 +287,7 @@ cadence = "weekly"
 cooldown_mode = "snapshot"
 retention = { type = "replace" }
 policy = "auto-merge"
-build = { mode = "emerge-full", use = ["-cuda", "-rocm", "-native", "-lto"], test = false }
+build = { mode = "emerge-full", use = ["-cuda", "-rocm", "-native", "-lto", "vulkan"], test = false }
 weekly_live_test = true
 
 # =============================================================================
