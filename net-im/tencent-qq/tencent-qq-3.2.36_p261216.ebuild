@@ -5,11 +5,11 @@ EAPI=8
 
 inherit desktop optfeature unpacker xdg
 
-BUILD="55173"
+BUILD="55723"
 
 qq_src_uri() {
 	printf "${1}? ( https://overlay.locez.com/"
-	printf "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/94678ac2/QQ_${PV/p/}_${2:-$1}_01.deb"
+	printf "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/1f13231a/QQ_${PV/p/}_${2:-$1}_01.deb"
 	printf " -> ${P}_${1}.deb )"
 }
 
