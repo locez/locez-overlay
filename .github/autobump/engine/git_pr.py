@@ -189,6 +189,19 @@ def publish_pr(
     if skip_ci and "[skip ci]" not in final_commit_msg.lower():
         final_commit_msg = f"{final_commit_msg}\n\n[skip ci]"
     run(["git", "commit", "-m", final_commit_msg], cwd=repo_root)
+
+    # Guard against stale queued checkouts: if origin/<base> already merged the exact same
+    # changes for the target paths, skip pushing and avoid opening a duplicate PR.
+    fetch_base = _run_with_retry(["git", "fetch", "origin", base], cwd=repo_root, check=False)
+    if fetch_base.returncode == 0:
+        base_ref = f"origin/{base}"
+        base_diff = run(["git", "diff", "--quiet", base_ref, "HEAD", "--", *existing_paths], cwd=repo_root, check=False)
+        if base_diff.returncode == 0:
+            return {"status": "no_changes", "pkg": pkg, "branch": branch, "base": base, "pr_num": "", "pr_url": ""}
+        rb = run(["git", "rebase", base_ref], cwd=repo_root, check=False)
+        if rb.returncode != 0:
+            run(["git", "rebase", "--abort"], cwd=repo_root, check=False)
+
     _run_with_retry(["git", "push", "--force", "origin", branch], cwd=repo_root)
 
     pr_num, pr_url = _find_open_pr(branch, repo_root)

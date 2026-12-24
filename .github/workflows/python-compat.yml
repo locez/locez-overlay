@@ -23,6 +23,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Detect packages needing PYTHON_COMPAT bump or EOL cleanup
         id: detect
@@ -61,6 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
 
       - name: Update PYTHON_COMPAT in ebuilds

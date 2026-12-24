@@ -968,6 +968,20 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             "ARCHITECTURE (ai-repair.yml): Share cross-arch verification via ./.github/actions/cross-arch-verify.",
         )
         autobump_pkg_yml = (workflows_dir / "_autobump-package.yml").read_text(encoding="utf-8")
+        autobump_yml = (workflows_dir / "autobump.yml").read_text(encoding="utf-8")
+        python_compat_yml = (workflows_dir / "python-compat.yml").read_text(encoding="utf-8")
+        for wf_name, wf_text in (
+            ("autobump.yml", autobump_yml),
+            ("_autobump-package.yml", autobump_pkg_yml),
+            ("python-compat.yml", python_compat_yml),
+        ):
+            self.assertIn(
+                "ref: ${{ github.ref_name }}",
+                wf_text,
+                f"ARCHITECTURE ({wf_name}): Checkout latest branch tip via 'ref: ${{{{ github.ref_name }}}}' "
+                "so concurrency-queued runs never operate on stale github.sha.",
+            )
+
         self.assertIn(
             "./.github/actions/cross-arch-verify",
             autobump_pkg_yml,
@@ -1368,7 +1382,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
 
             def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
                 commands.append(cmd)
-                if cmd[:3] == ["git", "diff", "--cached"]:
+                if cmd[:3] == ["git", "diff", "--cached"] or cmd[:4] == ["git", "diff", "--quiet", "origin/master"]:
                     return subprocess.CompletedProcess(cmd, 1, "", "")
                 if cmd[:3] == ["gh", "pr", "list"]:
                     return subprocess.CompletedProcess(cmd, 0, "[]", "")
@@ -1430,7 +1444,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             create_calls = {"n": 0}
 
             def flaky_create_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-                if cmd[:3] == ["git", "diff", "--cached"]:
+                if cmd[:3] == ["git", "diff", "--cached"] or cmd[:4] == ["git", "diff", "--quiet", "origin/master"]:
                     return subprocess.CompletedProcess(cmd, 1, "", "")
                 if cmd[:3] == ["gh", "pr", "list"]:
                     body = '[{"number": 99, "url": "https://github.com/org/test/pull/99"}]' if create_calls["n"] >= 2 else "[]"
@@ -1462,6 +1476,31 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             self.assertEqual(recovered["pr_num"], "99")
             self.assertEqual(create_calls["n"], 2)
             retry_sleep.assert_called_once_with(3)
+
+            # Stale checkout guard: when origin/master already matches HEAD for target paths,
+            # publish_pr must return no_changes without pushing or opening a duplicate PR.
+            stale_cmds: list[list[str]] = []
+
+            def stale_base_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                stale_cmds.append(cmd)
+                if cmd[:3] == ["git", "diff", "--cached"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                if cmd[:4] == ["git", "diff", "--quiet", "origin/master"]:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch("engine.git_pr.run", side_effect=stale_base_run):
+                stale_res = publish_pr(
+                    cfg,
+                    pkg="cat/demo",
+                    branch="autobump/cat-demo",
+                    commit_message="cat/demo: bump 0.9 -> 1.0",
+                    pr_title="cat/demo: bump 0.9 -> 1.0",
+                    pr_body="body",
+                )
+            self.assertEqual(stale_res["status"], "no_changes")
+            self.assertFalse(any(c[:2] == ["git", "push"] for c in stale_cmds))
+            self.assertFalse(any(c[:3] == ["gh", "pr", "create"] for c in stale_cmds))
 
             # merge_pr recovers cleanly if PR was already merged server-side despite gh pr merge error
             def already_merged_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
