@@ -65,20 +65,22 @@ src_compile() {
 src_test() {
 	# Unexport outer Portage configuration variables from child processes while
 	# keeping shell variables intact for eclass helpers (e.g. `usex debug`).
-	# Otherwise mortis's probe tests inherit the host Portage config instead of
-	# their isolated PORTAGE_OVERRIDE_EPREFIX fixtures.
+	# Otherwise mortis's probe tests inherit the host Portage config (including
+	# host CHOST/ARCH on arm64 and ANSI color output) instead of their isolated
+	# PORTAGE_OVERRIDE_EPREFIX fixtures.
 	(
 		local unexport_vars=(
-			ACCEPT_KEYWORDS ACCEPT_LICENSE ACCEPT_PROPERTIES ACCEPT_RESTRICT
-			BINPKG_FORMAT BINPKG_GPG_VERIFY_GPG_HOME
-			CONFIG_PROTECT CONFIG_PROTECT_MASK
-			DISTDIR EMERGE_DEFAULT_OPTS EPREFIX EROOT ESYSROOT BROOT
-			FEATURES GENTOO_MIRRORS PKGDIR
+			ABI ACCEPT_KEYWORDS ACCEPT_LICENSE ACCEPT_PROPERTIES ACCEPT_RESTRICT
+			ARCH BINPKG_FORMAT BINPKG_GPG_VERIFY_GPG_HOME BROOT
+			CBUILD CHOST CONFIG_PROTECT CONFIG_PROTECT_MASK DEFAULT_ABI
+			DISTDIR ELIBC EMERGE_DEFAULT_OPTS EPREFIX EROOT ESYSROOT
+			FEATURES GENTOO_MIRRORS KERNEL MULTILIB_ABIS PKGDIR
 			PORTAGE_ACTUAL_DISTDIR PORTAGE_BINHOST PORTAGE_CONFIGROOT
 			PORTAGE_REPOSITORIES PORTAGE_TMPDIR PORTDIR PORTDIR_OVERLAY
-			ROOT SYSROOT USE
+			ROOT SYSROOT USE USERLAND
 		)
 		export -n "${unexport_vars[@]}"
+		export NOCOLOR=true NO_COLOR=1
 		cargo_src_test --workspace
 	) || die
 }
