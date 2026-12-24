@@ -80,7 +80,13 @@ src_test() {
 			ROOT SYSROOT USE USERLAND
 		)
 		export -n "${unexport_vars[@]}"
-		export NOCOLOR=true NO_COLOR=1
+		# Portage's `havecolor` defaults to on and is only disabled once emerge
+		# checks `sys.stdout.isatty()`: mortis's probe rebinds stdout to stderr,
+		# so under a CI tty Portage colorizes atoms (`green("app-misc/nope")`)
+		# and the probe's plain-text error assertions miss. NO_COLOR/NOCOLOR
+		# merely stop Portage from turning color on, they never turn it off, so
+		# force a dumb terminal to keep the fixture output byte-exact.
+		export NOCOLOR=true NO_COLOR=1 TERM=dumb
 		cargo_src_test --workspace
 	) || die
 }
