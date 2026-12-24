@@ -114,6 +114,23 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }
 
+[packages."app-portage/mortis"]
+detect = { type = "nvchecker", source = "github", github = "locez/mortis", use_latest_release = true, prefix = "v" }
+strategy = "rust-vendor"
+min_age_days = 0
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-full", test = true }
+weekly_live_test = true
+
+[packages."app-portage/mortis-bin"]
+detect = { type = "nvchecker", source = "github", github = "locez/mortis", use_latest_release = true, prefix = "v" }
+strategy = { type = "github-release", url_template = "https://github.com/locez/mortis/releases/download/v{ver}/mortis-v{ver}-x86_64-unknown-linux-musl.tar.gz", dist_template = "mortis-bin-{ver}-amd64.tar.gz", extra_dists = [{ url_template = "https://github.com/locez/mortis/releases/download/v{ver}/mortis-v{ver}-aarch64-unknown-linux-musl.tar.gz", dist_template = "mortis-bin-{ver}-arm64.tar.gz" }] }
+min_age_days = 0
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-bin" }
+
 [packages."dev-python/pure-protobuf"]
 detect = { type = "nvchecker", source = "pypi", pypi = "pure-protobuf" }
 strategy = "pypi"
