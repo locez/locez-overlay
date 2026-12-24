@@ -6,7 +6,7 @@ EAPI=8
 DESCRIPTION="Google Antigravity CLI (agy) - terminal-based AI coding agent"
 HOMEPAGE="https://antigravity.google/product/antigravity-cli"
 
-MY_BUILD_ID="6436761342181376"
+MY_BUILD_ID="4620199824064512"
 MY_URI="https://storage.googleapis.com/antigravity-public/antigravity-cli/${PV}-${MY_BUILD_ID}"
 # Upstream dropped the musl build line in 1.6.2: the linux_amd64_musl / linux_arm64_musl
 # auto-updater manifests and their cli_linux_*_musl.tar.gz blobs no longer exist upstream.
