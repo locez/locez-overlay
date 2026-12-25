@@ -39,6 +39,7 @@ QA_FLAGS_IGNORED="usr/bin/mortis"
 DOCS=(
 	README.md
 	docs/ARCHITECTURE.md
+	docs/COMPATIBILITY.md
 )
 
 src_unpack() {
@@ -66,7 +67,7 @@ src_test() {
 	# Unexport outer Portage configuration variables from child processes while
 	# keeping shell variables intact for eclass helpers (e.g. `usex debug`).
 	# Otherwise mortis's probe tests inherit the host Portage config (including
-	# host CHOST/ARCH on arm64 and ANSI color output) instead of their isolated
+	# host CHOST/ARCH on arm64) instead of their isolated
 	# PORTAGE_OVERRIDE_EPREFIX fixtures.
 	(
 		local unexport_vars=(
@@ -80,13 +81,6 @@ src_test() {
 			ROOT SYSROOT USE USERLAND
 		)
 		export -n "${unexport_vars[@]}"
-		# Portage's `havecolor` defaults to on and is only disabled once emerge
-		# checks `sys.stdout.isatty()`: mortis's probe rebinds stdout to stderr,
-		# so under a CI tty Portage colorizes atoms (`green("app-misc/nope")`)
-		# and the probe's plain-text error assertions miss. NO_COLOR/NOCOLOR
-		# merely stop Portage from turning color on, they never turn it off, so
-		# force a dumb terminal to keep the fixture output byte-exact.
-		export NOCOLOR=true NO_COLOR=1 TERM=dumb
 		cargo_src_test --workspace
 	) || die
 }
