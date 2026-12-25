@@ -21,10 +21,6 @@ RDEPEND="
 	)
 "
 
-PATCHES=(
-	"${FILESDIR}/${PN}-0.28.0-python3.15-reader-context.patch"
-)
-
 src_prepare() {
 	sed -i \
 		-e 's/build-backend = "uv_build"/build-backend = "hatchling.build"/' \
