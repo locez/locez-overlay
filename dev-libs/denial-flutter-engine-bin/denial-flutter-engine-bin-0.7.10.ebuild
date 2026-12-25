@@ -6,13 +6,22 @@ EAPI=8
 inherit unpacker
 
 DESCRIPTION="Prebuilt Flutter Engine runtime for Denial"
-HOMEPAGE="https://github.com/denialwm/denial"
-SRC_URI="https://denialwm.github.io/denial/x86_64/denial-flutter-engine-1:${PV}-1-x86_64.pkg.tar.zst -> ${P}.pkg.tar.zst"
+HOMEPAGE="https://denialwm.org https://github.com/denialwm/denial"
+SRC_URI="
+	amd64? (
+		https://github.com/denialwm/denial/releases/download/v${PV}/denial-flutter-engine-1.${PV}-1-x86_64.pkg.tar.zst
+			-> ${P}-amd64.pkg.tar.zst
+	)
+	arm64? (
+		https://github.com/denialwm/denial/releases/download/v${PV}/denial-flutter-engine-1.${PV}-1-aarch64.pkg.tar.zst
+			-> ${P}-arm64.pkg.tar.zst
+	)
+"
 S="${WORKDIR}"
 
 LICENSE="BSD"
 SLOT="0"
-KEYWORDS="-* ~amd64"
+KEYWORDS="-* ~amd64 ~arm64"
 
 RDEPEND="media-libs/fontconfig"
 BDEPEND="app-arch/zstd"
@@ -22,9 +31,8 @@ QA_PREBUILT="usr/lib/denial/flutter/lib/libflutter_engine.so"
 QA_PRESTRIPPED="${QA_PREBUILT}"
 
 src_install() {
-	insinto /usr/lib/denial/flutter/lib
-	doins usr/lib/denial/flutter/lib/libflutter_engine.so
-	fperms 0755 /usr/lib/denial/flutter/lib/libflutter_engine.so
+	exeinto /usr/lib/denial/flutter/lib
+	doexe usr/lib/denial/flutter/lib/libflutter_engine.so
 
 	insinto /usr/lib/denial/flutter/data
 	doins usr/lib/denial/flutter/data/icudtl.dat
@@ -33,6 +41,5 @@ src_install() {
 	doins -r usr/share/denial/flutter-engine/.
 
 	dodoc usr/share/doc/denial-flutter-engine/BUILD_INFO.md
-	dodoc usr/share/licenses/denial-flutter-engine/LICENSE.flutter
-	dodoc usr/share/licenses/denial-flutter-engine/LICENSE.third_party
+	dodoc usr/share/doc/denial-flutter-engine/copyright
 }

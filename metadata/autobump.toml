@@ -62,11 +62,7 @@ probe_packages = [
   "app-office/wps-office",
   "media-sound/qqmusic",
 ]
-untracked_packages = [
-  "dev-libs/denial-flutter-engine-bin",
-  "gui-wm/denial",
-  "gui-wm/denial-bin",
-]
+untracked_packages = []
 
 # =============================================================================
 # Package Specifications (smoke tests auto-discovered from .github/smoke/<cat>/<pn>.sh)
@@ -131,6 +127,15 @@ retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }
 
+[packages."dev-libs/denial-flutter-engine-bin"]
+detect = { type = "nvchecker", source = "github", github = "denialwm/denial", use_max_tag = true, include_regex = "v[0-9]+\\.[0-9]+\\.[0-9]+", prefix = "v" }
+strategy = { type = "github-release", url_template = "https://github.com/denialwm/denial/releases/download/v{ver}/denial-flutter-engine-1.{ver}-1-x86_64.pkg.tar.zst", dist_template = "denial-flutter-engine-bin-{ver}-amd64.pkg.tar.zst", extra_dists = [{ url_template = "https://github.com/denialwm/denial/releases/download/v{ver}/denial-flutter-engine-1.{ver}-1-aarch64.pkg.tar.zst", dist_template = "denial-flutter-engine-bin-{ver}-arm64.pkg.tar.zst" }] }
+cadence = "weekly"
+cooldown_mode = "snapshot"
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-bin" }
+
 [packages."dev-python/pure-protobuf"]
 detect = { type = "nvchecker", source = "pypi", pypi = "pure-protobuf" }
 strategy = "pypi"
@@ -183,6 +188,26 @@ build = { mode = "emerge-full", test = false }
 detect = { type = "nvchecker", source = "github", github = "locez/merry", use_latest_release = true, prefix = "v" }
 strategy = { type = "github-release", url_template = "https://github.com/locez/merry/releases/download/v{ver}/merry-v{ver}-x86_64-unknown-linux-musl.tar.gz", dist_template = "merry-bin-{ver}-amd64.tar.gz", extra_dists = [{ url_template = "https://github.com/locez/merry/releases/download/v{ver}/merry-v{ver}-aarch64-unknown-linux-musl.tar.gz", dist_template = "merry-bin-{ver}-arm64.tar.gz" }] }
 min_age_days = 0
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-bin" }
+
+[packages."gui-wm/denial"]
+detect = { type = "nvchecker", source = "github", github = "denialwm/denial", use_max_tag = true, include_regex = "v[0-9]+\\.[0-9]+\\.[0-9]+", prefix = "v" }
+strategy = { type = "rust-vendor", manifest_dir = "compositor", extra_dists = [{ url_template = "https://github.com/denialwm/denial/releases/download/v{ver}/denial-{ver}-1-x86_64.pkg.tar.zst", dist_template = "denial-{ver}-1-x86_64.pkg.tar.zst" }, { url_template = "https://github.com/denialwm/denial/releases/download/v{ver}/denial-{ver}-1-aarch64.pkg.tar.zst", dist_template = "denial-{ver}-1-aarch64.pkg.tar.zst" }] }
+cadence = "weekly"
+cooldown_mode = "snapshot"
+depends_on = ["dev-libs/denial-flutter-engine-bin"]
+retention = { type = "replace" }
+policy = "auto-merge"
+build = { mode = "emerge-full", test = true }
+
+[packages."gui-wm/denial-bin"]
+detect = { type = "nvchecker", source = "github", github = "denialwm/denial", use_max_tag = true, include_regex = "v[0-9]+\\.[0-9]+\\.[0-9]+", prefix = "v" }
+strategy = { type = "github-release", url_template = "https://github.com/denialwm/denial/releases/download/v{ver}/denial-{ver}-1-x86_64.pkg.tar.zst", dist_template = "denial-{ver}-1-x86_64.pkg.tar.zst", extra_dists = [{ url_template = "https://github.com/denialwm/denial/releases/download/v{ver}/denial-{ver}-1-aarch64.pkg.tar.zst", dist_template = "denial-{ver}-1-aarch64.pkg.tar.zst" }] }
+cadence = "weekly"
+cooldown_mode = "snapshot"
+depends_on = ["dev-libs/denial-flutter-engine-bin"]
 retention = { type = "replace" }
 policy = "auto-merge"
 build = { mode = "emerge-bin" }
