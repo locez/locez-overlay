@@ -125,14 +125,19 @@ class TestSchemaAndConfig(unittest.TestCase):
         self.assertEqual(self.cfg.effective_min_age_days("net-im/tencent-qq"), 7)
         self.assertEqual(self.cfg.packages["dev-util/grok-cli"].cadence, "weekly")
         for snap_pkg in (
+            "dev-libs/denial-flutter-engine-bin",
             "dev-util/grok-cli",
             "dev-util/magpie-bin",
+            "gui-wm/denial",
+            "gui-wm/denial-bin",
             "net-im/dingtalk",
             "sci-ml/llama-cpp",
             "sys-kernel/xanmod-sources",
             "sys-kernel/cachyos-sources",
         ):
             self.assertEqual(self.cfg.packages[snap_pkg].cooldown_mode, "snapshot")
+        self.assertEqual(self.cfg.packages["gui-wm/denial"].depends_on, ("dev-libs/denial-flutter-engine-bin",))
+        self.assertEqual(self.cfg.packages["gui-wm/denial-bin"].depends_on, ("dev-libs/denial-flutter-engine-bin",))
         self.assertGreaterEqual(len(self.cfg.packages), 19)
         for pkg, spec in self.cfg.packages.items():
             if spec.strategy:
@@ -205,6 +210,29 @@ class TestSchemaAndConfig(unittest.TestCase):
 
             (root / "metadata" / "autobump.toml").write_text(
                 '[overlay]\nname = "t"\n[packages."cat/demo"]\ndetect = { type = "none" }\ncooldown_mode = "bogus"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(root)
+
+            (root / "metadata" / "autobump.toml").write_text(
+                '[overlay]\nname = "t"\n[packages."cat/demo"]\ndetect = { type = "none" }\ndepends_on = ["cat/demo"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(root)
+
+            (root / "metadata" / "autobump.toml").write_text(
+                '[overlay]\nname = "t"\n[packages."cat/demo"]\ndetect = { type = "none" }\ndepends_on = ["cat/missing"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(root)
+
+            (root / "metadata" / "autobump.toml").write_text(
+                '[overlay]\nname = "t"\n'
+                '[packages."cat/a"]\ndetect = { type = "none" }\ndepends_on = ["cat/b"]\n'
+                '[packages."cat/b"]\ndetect = { type = "none" }\ndepends_on = ["cat/a"]\n',
                 encoding="utf-8",
             )
             with self.assertRaises(ConfigError):
@@ -1868,6 +1896,180 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
                 recovered = load_cooldown_state(snap_state, backup_path=backup_state)
                 self.assertEqual(set(recovered["seen"]["sci-ml/fast"]["versions"]), {"0_pre180", "0_pre260"})
 
+    def test_depends_on_deferral_and_snapshot_catchup(self) -> None:
+        import datetime
+        from unittest.mock import patch
+
+        base_cfg = load_config(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for pkg, eb in (("cat/base", "base-1.0.ebuild"), ("cat/app", "app-1.0.ebuild")):
+                pdir = root / pkg
+                pdir.mkdir(parents=True)
+                (pdir / eb).write_text("EAPI=8\n", encoding="utf-8")
+
+            cfg = AutomationConfig(
+                repo_root=root,
+                overlay=base_cfg.overlay,
+                build=base_cfg.build,
+                notify=base_cfg.notify,
+                ai_repair=base_cfg.ai_repair,
+                detect=DetectDefaults(default_min_age_days=7),
+                packages={
+                    "cat/base": PackageSpec(
+                        pkg="cat/base",
+                        detect={"type": "nvchecker", "source": "github", "github": "org/proj"},
+                        strategy="github-release",
+                        cadence="weekly",
+                        cooldown_mode="snapshot",
+                    ),
+                    "cat/app": PackageSpec(
+                        pkg="cat/app",
+                        detect={"type": "nvchecker", "source": "github", "github": "org/proj"},
+                        strategy="rust-vendor",
+                        cadence="weekly",
+                        cooldown_mode="snapshot",
+                        depends_on=("cat/base",),
+                    ),
+                },
+            )
+            state_file = root / "state.json"
+            up_ver = {"v": "1.1"}
+
+            def fake_nv(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                conf = Path(cmd[cmd.index("-c") + 1])
+                parsed = tomllib.loads(conf.read_text(encoding="utf-8"))
+                queried = [k for k in parsed if k != "__config__"]
+                new_json = Path(parsed["__config__"]["newver"])
+                new_json.write_text(
+                    json.dumps({"version": 2, "data": {p: {"version": up_ver["v"]} for p in queried}}),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            day0 = datetime.datetime(2026, 12, 7, 2, 0, 0, tzinfo=datetime.timezone.utc)
+            with (
+                patch("engine.detect.run", side_effect=fake_nv),
+                patch("engine.detect.run_guard_alerts", return_value=([], [])),
+            ):
+                # Day 0: both enter cooldown at 1.1
+                r0 = detect_updates(cfg, cooldown_state_file=state_file, now=day0)
+                self.assertEqual(r0["updates"], [])
+                self.assertEqual(r0["deferred"], [])
+
+                # Day 7: both mature; cat/base releases 1.1 while cat/app defers until cat/base lands
+                day7 = day0 + datetime.timedelta(days=7)
+                r7 = detect_updates(cfg, cooldown_state_file=state_file, now=day7)
+                self.assertEqual([(u["pkg"], u["upstream_ver"]) for u in r7["updates"]], [("cat/base", "1.1")])
+                self.assertEqual([(d["pkg"], d["upstream_ver"]) for d in r7["deferred"]], [("cat/app", "1.1")])
+
+                # Day 8 (skip_weekly=True): after cat/base merges 1.1, cat/app wakes up and catches up to 1.1
+                (root / "cat" / "base" / "base-1.1.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+                up_ver["v"] = "1.2"
+                day8 = day0 + datetime.timedelta(days=8)
+                r8 = detect_updates(cfg, skip_weekly=True, cooldown_state_file=state_file, now=day8)
+                self.assertEqual([(u["pkg"], u["upstream_ver"]) for u in r8["updates"]], [("cat/app", "1.1")])
+                self.assertEqual(r8["deferred"], [])
+
+    def test_rust_vendor_extra_dists_and_retention(self) -> None:
+        from unittest.mock import patch
+
+        from engine.deps import DepsResolution
+        from engine.plugins.rust import bump_rust_vendor
+
+        base_cfg = load_config(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "cat" / "hybrid"
+            pdir.mkdir(parents=True)
+            (pdir / "hybrid-1.0.ebuild").write_text(
+                'EAPI=8\nRUST_MIN_VER="1.95.0"\nSRC_URI="__DEPS_TARBALL_URI__"\n',
+                encoding="utf-8",
+            )
+            spec = PackageSpec(
+                pkg="cat/hybrid",
+                detect={"type": "nvchecker", "source": "github", "github": "org/hybrid", "prefix": "v"},
+                strategy="rust-vendor",
+                strategy_opts={
+                    "manifest_dir": "compositor",
+                    "extra_dists": [
+                        {
+                            "url_template": "https://example.invalid/v{ver}/hybrid-{ver}-x86_64.pkg.tar.zst",
+                            "dist_template": "hybrid-{ver}-amd64-aot.pkg.tar.zst",
+                        },
+                        {
+                            "url_template": "https://example.invalid/v{ver}/hybrid-{ver}-aarch64.pkg.tar.zst",
+                            "dist_template": "hybrid-{ver}-arm64-aot.pkg.tar.zst",
+                        },
+                    ],
+                },
+            )
+            cfg = AutomationConfig(
+                repo_root=root,
+                overlay=OverlayConfig(
+                    name="test",
+                    repository="org/test",
+                    base_branch="master",
+                    maintainer="me",
+                    distfiles_repo="org/test-distfiles",
+                ),
+                build=base_cfg.build,
+                notify=base_cfg.notify,
+                ai_repair=base_cfg.ai_repair,
+                packages={"cat/hybrid": spec},
+            )
+            work = root / "work"
+            work.mkdir()
+            fetched: list[str] = []
+
+            def fake_dl(url: str, dest: Path) -> Path:
+                fetched.append(url)
+                dest.write_bytes(url.encode("utf-8"))
+                return dest
+
+            def fake_ensure(**kwargs: object) -> DepsResolution:
+                out_tar = kwargs["out_tar"]
+                assert isinstance(out_tar, Path)
+                out_tar.write_bytes(b"deps-tar")
+                return DepsResolution(
+                    pkg="cat/hybrid",
+                    ver="2.0",
+                    kind="rust",
+                    tag="cat-hybrid-2.0",
+                    action="built_local_only",
+                    download_url="https://example.invalid/deps.tar.xz",
+                    min_toolchain_ver="1.98.0",
+                    has_git_crates=True,
+                    tarball=out_tar,
+                )
+
+            ctx = BumpContext(cfg=cfg, spec=spec, target_ver="2.0", work=work)
+            with (
+                patch("engine.plugins.vendor.download_file", side_effect=fake_dl),
+                patch("engine.plugins.vendor.ensure_deps_tarball", side_effect=fake_ensure),
+            ):
+                bump_rust_vendor(ctx)
+
+            self.assertEqual(
+                fetched,
+                [
+                    "https://github.com/org/hybrid/archive/refs/tags/v2.0.tar.gz",
+                    "https://example.invalid/v2.0/hybrid-2.0-x86_64.pkg.tar.zst",
+                    "https://example.invalid/v2.0/hybrid-2.0-aarch64.pkg.tar.zst",
+                ],
+            )
+            self.assertFalse((pdir / "hybrid-1.0.ebuild").exists())
+            new_eb = (pdir / "hybrid-2.0.ebuild").read_text(encoding="utf-8")
+            self.assertIn('RUST_MIN_VER="1.98.0"', new_eb)
+            manifest = (pdir / "Manifest").read_text(encoding="utf-8")
+            for dist in (
+                "hybrid-2.0.tar.gz",
+                "hybrid-2.0-deps.tar.xz",
+                "hybrid-2.0-amd64-aot.pkg.tar.zst",
+                "hybrid-2.0-arm64-aot.pkg.tar.zst",
+            ):
+                self.assertIn(f"DIST {dist} ", manifest)
+
     def test_pinned_dingtalk_yanked_pypi_and_wechat_missing_length(self) -> None:
         from unittest.mock import patch
 
@@ -2594,6 +2796,16 @@ build = { mode = "emerge-full" }
             cargo_toml = root / "Cargo.toml"
             cargo_toml.write_text('[workspace.package]\nrust-version = "1.95"\n', encoding="utf-8")
             self.assertEqual(_read_cargo_rust_version(cargo_toml), "1.95.0")
+
+            # Fallback to rust-toolchain.toml when Cargo.toml has no explicit rust-version
+            tc_root = root / "tc_proj"
+            comp_dir = tc_root / "compositor"
+            comp_dir.mkdir(parents=True)
+            (comp_dir / "Cargo.toml").write_text('[package]\nname = "demo"\nedition = "2024"\n', encoding="utf-8")
+            (tc_root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.0"\n', encoding="utf-8")
+            self.assertEqual(_read_cargo_rust_version(comp_dir / "Cargo.toml", repo_root=tc_root), "1.98.0")
+            (tc_root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "stable"\n', encoding="utf-8")
+            self.assertEqual(_read_cargo_rust_version(comp_dir / "Cargo.toml", repo_root=tc_root), "")
 
             src_root = root / "demo-1.0.0"
             web_dir = src_root / "web"

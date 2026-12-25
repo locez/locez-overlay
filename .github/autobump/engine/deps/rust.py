@@ -45,21 +45,41 @@ def _normalize_rust_version(ver: str) -> str:
     return cleaned
 
 
-def _read_cargo_rust_version(cargo_toml: Path) -> str:
-    if not cargo_toml.is_file():
+def _read_rust_toolchain_version(directory: Path) -> str:
+    tc_path = directory / "rust-toolchain.toml"
+    if not tc_path.is_file():
         return ""
     try:
-        data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+        data = tomllib.loads(tc_path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
         return ""
-    for section in ("package", "workspace"):
-        sec = data.get(section)
-        if isinstance(sec, dict):
-            if isinstance(sec.get("rust-version"), str):
-                return _normalize_rust_version(sec["rust-version"])
-            pkg = sec.get("package")
-            if isinstance(pkg, dict) and isinstance(pkg.get("rust-version"), str):
-                return _normalize_rust_version(pkg["rust-version"])
+    toolchain = data.get("toolchain")
+    if isinstance(toolchain, dict):
+        channel = toolchain.get("channel")
+        if isinstance(channel, str) and re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", channel.strip()):
+            return _normalize_rust_version(channel)
+    return ""
+
+
+def _read_cargo_rust_version(cargo_toml: Path, *, repo_root: Path | None = None) -> str:
+    if cargo_toml.is_file():
+        try:
+            data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            data = {}
+        for section in ("package", "workspace"):
+            sec = data.get(section)
+            if isinstance(sec, dict):
+                if isinstance(sec.get("rust-version"), str):
+                    return _normalize_rust_version(sec["rust-version"])
+                pkg = sec.get("package")
+                if isinstance(pkg, dict) and isinstance(pkg.get("rust-version"), str):
+                    return _normalize_rust_version(pkg["rust-version"])
+    for cand in (cargo_toml.parent, repo_root):
+        if cand is not None:
+            ver = _read_rust_toolchain_version(cand)
+            if ver:
+                return ver
     return ""
 
 
@@ -75,7 +95,7 @@ def stage_rust_deps(
     if not cargo_toml.is_file():
         raise BumpError(f"Cargo.toml not found in {manifest_root}")
 
-    rust_min_ver = _read_cargo_rust_version(cargo_toml)
+    rust_min_ver = _read_cargo_rust_version(cargo_toml, repo_root=src_root)
     vendor_dir = stage_dir / "cargo_home" / "gentoo"
     vendor_dir.parent.mkdir(parents=True, exist_ok=True)
 

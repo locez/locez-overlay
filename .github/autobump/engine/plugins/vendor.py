@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 from collections.abc import Callable
@@ -45,6 +46,17 @@ def resolve_upstream_src(ctx: BumpContext) -> tuple[str, str]:
     )
 
 
+def _extra_dist_specs(spec_opts: dict, pn: str, ver: str) -> list[tuple[str, str]]:
+    """Expand optional strategy.extra_dists templates into (distname, url) pairs."""
+    strip_prefix = str(spec_opts.get("tag_ver_strip_prefix", ""))
+    tag_ver = ver[len(strip_prefix) :] if strip_prefix and ver.startswith(strip_prefix) else ver
+    fmt = {"ver": ver, "tag_ver": tag_ver, "pn": pn}
+    return [
+        (str(extra["dist_template"]).format(**fmt), str(extra["url_template"]).format(**fmt))
+        for extra in spec_opts.get("extra_dists", ())
+    ]
+
+
 def apply_vendor_retention(
     ctx: BumpContext,
     entries: dict[str, str],
@@ -62,6 +74,7 @@ def apply_vendor_retention(
             deps_tarball_name(spec.pn, v),
             f"{spec.pn}-{v}-vendor.tar.xz",
             f"{spec.pn}-{v}-crates.tar.xz",
+            *(distname for distname, _ in _extra_dist_specs(spec.strategy_opts, spec.pn, v)),
         ],
     )
 
@@ -108,9 +121,18 @@ def bump_vendor_package(ctx: BumpContext, *, kind: DepsKind) -> None:
     new_eb.write_text(eb_text, encoding="utf-8")
 
     manifest_path = pdir / "Manifest"
-    entries = parse_manifest(manifest_path) if spec.retention.type == "keep-latest" else {}
+    existing = parse_manifest(manifest_path)
+    entries = dict(existing) if spec.retention.type == "keep-latest" else {}
+    preserve_dists = tuple(str(p) for p in spec.strategy_opts.get("preserve_dists", ()))
+    if preserve_dists:
+        for distname, line in existing.items():
+            if any(fnmatch.fnmatch(distname, pat) for pat in preserve_dists):
+                entries[distname] = line
     entries[src_dist] = dist_manifest_line(src_dist, src_dl)
     entries[deps_dist] = dist_manifest_line(deps_dist, deps_tar)
+    for extra_dist, extra_url in _extra_dist_specs(spec.strategy_opts, spec.pn, new_ver):
+        extra_dl = download_file(extra_url, ctx.work / extra_dist)
+        entries[extra_dist] = dist_manifest_line(extra_dist, extra_dl)
     dist_tpl = str(spec.strategy_opts.get("dist_template", ""))
     apply_vendor_retention(
         ctx,

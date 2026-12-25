@@ -84,6 +84,7 @@ jobs:
           UPDATES=$(jq -c '.updates' "${{ runner.temp }}/detect.json")
           COUNT=$(jq '.updates | length' "${{ runner.temp }}/detect.json")
           COOL_COUNT=$(jq '.cooling_down | length' "${{ runner.temp }}/detect.json")
+          DEFER_COUNT=$(jq '.deferred | length' "${{ runner.temp }}/detect.json")
           echo "matrix=$UPDATES" >> "$GITHUB_OUTPUT"
           if [ "$COUNT" -gt 0 ]; then
             echo "has_updates=true" >> "$GITHUB_OUTPUT"
@@ -103,6 +104,16 @@ jobs:
               echo "| Package | Local | Upstream | Age (days) | Min Age | Ready At (UTC) |"
               echo "| :--- | :--- | :--- | ---: | ---: | :--- |"
               jq -r '.cooling_down[] | "| `\(.pkg)` | `\(.local_ver)` | `\(.upstream_ver)` | \(.age_days) | \(.min_age_days) | `\(.ready_at)` |"' "${{ runner.temp }}/detect.json"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$DEFER_COUNT" -gt 0 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Deferred (Waiting for Co-Versioned Dependencies)"
+              echo ""
+              echo "| Package | Local | Upstream | Reason |"
+              echo "| :--- | :--- | :--- | :--- |"
+              jq -r '.deferred[] | "| `\(.pkg)` | `\(.local_ver)` | `\(.upstream_ver)` | \(.reason) |"' "${{ runner.temp }}/detect.json"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 

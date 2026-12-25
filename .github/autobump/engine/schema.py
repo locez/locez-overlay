@@ -49,6 +49,7 @@ VALID_PACKAGE_KEYS: frozenset[str] = frozenset(
         "cadence",
         "min_age_days",
         "cooldown_mode",
+        "depends_on",
         "retention",
         "policy",
         "build",
@@ -153,6 +154,7 @@ class PackageSpec:
     cadence: Cadence = "daily"
     min_age_days: int | None = None
     cooldown_mode: CooldownMode = "latest"
+    depends_on: tuple[str, ...] = ()
     retention: RetentionSpec = field(default_factory=RetentionSpec)
     policy: MergePolicy = "pr-only"
     build: BuildSpec = field(default_factory=BuildSpec)
@@ -426,6 +428,14 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
             raise ConfigError(
                 f"{pkg}: invalid cooldown_mode '{cooldown_mode}' (expected one of {sorted(VALID_COOLDOWN_MODES)})"
             )
+        raw_deps = pdata.get("depends_on", ())
+        if not isinstance(raw_deps, list | tuple) or not all(
+            isinstance(d, str) and "/" in d.strip() for d in raw_deps
+        ):
+            raise ConfigError(f"{pkg}: depends_on must be a list of 'category/name' package atoms")
+        depends_on = tuple(d.strip() for d in raw_deps)
+        if pkg in depends_on:
+            raise ConfigError(f"{pkg}: depends_on cannot reference itself")
 
         smoke_script = str(pdata.get("smoke_test_script", "")).strip()
         if smoke_script:
@@ -445,12 +455,36 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
             cadence=cadence,
             min_age_days=min_age_days,
             cooldown_mode=cooldown_mode,
+            depends_on=depends_on,
             retention=_parse_retention_spec(pkg, dict(pdata.get("retention", {}))),
             policy=policy,
             build=_parse_build_spec(pkg, dict(pdata.get("build", {}))),
             smoke_test_script=smoke_script,
             weekly_live_test=bool(pdata.get("weekly_live_test", False)),
         )
+
+    for pkg, spec in packages.items():
+        for dep in spec.depends_on:
+            if dep not in packages:
+                raise ConfigError(f"{pkg}: depends_on references undeclared package '{dep}'")
+
+    # Reject dependency cycles in depends_on
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _check_cycle(node: str) -> None:
+        if node in visited:
+            return
+        if node in visiting:
+            raise ConfigError(f"depends_on cycle detected involving '{node}'")
+        visiting.add(node)
+        for dep in packages[node].depends_on:
+            _check_cycle(dep)
+        visiting.remove(node)
+        visited.add(node)
+
+    for pkg in packages:
+        _check_cycle(pkg)
 
     hl = raw.get("health", {})
     probe_urls = tuple(str(u) for u in hl.get("probe_urls", ()))

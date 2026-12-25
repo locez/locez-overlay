@@ -353,6 +353,64 @@ def filter_throttled_updates(
     return kept, throttled
 
 
+def filter_dependency_updates(
+    cfg: AutomationConfig,
+    updates: list[dict[str, Any]],
+    cooldown_state: dict[str, Any] | None = None,
+    *,
+    now: datetime.datetime | None = None,
+    ignore_cooldown: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Defer co-versioned updates until every package in `spec.depends_on` reaches the target version on master."""
+    now_dt = _utc_now(now)
+    kept: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+
+    for item in updates:
+        pkg = item["pkg"]
+        spec = cfg.get_package(pkg)
+        if not spec.depends_on:
+            kept.append(item)
+            continue
+
+        local_ver = str(item["local_ver"])
+        target_ver = str(item["upstream_ver"])
+        dep_locals: list[tuple[str, str | None]] = [
+            (dep, get_local_version(cfg.repo_root, dep, cfg.get_package(dep).strategy))
+            for dep in spec.depends_on
+        ]
+        missing = [dep for dep, ver in dep_locals if not ver]
+        if missing:
+            deferred.append({**item, "reason": f"waiting for {', '.join(missing)} (no local version)"})
+            continue
+
+        resolved_deps = [(dep, str(ver)) for dep, ver in dep_locals]
+        blocking = [(dep, ver) for dep, ver in resolved_deps if version_key(ver) < version_key(target_ver)]
+        if not blocking:
+            kept.append(item)
+            continue
+
+        cap_ver = min((ver for _, ver in resolved_deps), key=version_key)
+        min_age_days = cfg.effective_min_age_days(pkg)
+        can_catch_up = False
+        if version_key(cap_ver) > version_key(local_ver):
+            if ignore_cooldown or min_age_days <= 0 or cooldown_state is None:
+                can_catch_up = True
+            elif spec.cooldown_mode == "snapshot":
+                snap_versions = _extract_snapshot_versions(cooldown_state.get("seen", {}).get(pkg), now_dt)
+                cap_dt = snap_versions.get(cap_ver)
+                if cap_dt is not None and (now_dt - cap_dt).total_seconds() >= min_age_days * 86400:
+                    can_catch_up = True
+
+        if can_catch_up:
+            kept.append({**item, "upstream_ver": cap_ver})
+        else:
+            block_desc = ", ".join(f"{dep} (local {ver})" for dep, ver in blocking)
+            deferred.append({**item, "reason": f"waiting for {block_desc} >= {target_ver}"})
+
+    return kept, deferred
+
+
 def detect_updates(
     cfg: AutomationConfig,
     *,
@@ -367,6 +425,7 @@ def detect_updates(
     """Run nvchecker (generated from autobump.toml), plugin custom detectors, cooldown gate, and guard alert checks."""
     updates: list[dict[str, Any]] = []
     cooling_down: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
     throttled: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     zfs_alerts: list[dict[str, str]] = []
@@ -493,6 +552,16 @@ def detect_updates(
                 save_cooldown_state(cooldown_backup_file, next_state)
             except OSError:
                 pass
+        cooldown_state = next_state
+
+    if updates:
+        updates, deferred = filter_dependency_updates(
+            cfg,
+            updates,
+            cooldown_state,
+            now=now_dt,
+            ignore_cooldown=ignore_cooldown,
+        )
 
     if throttle_failed and updates:
         open_issues = fetch_open_failure_issues(cfg)
@@ -501,6 +570,7 @@ def detect_updates(
     return {
         "updates": updates,
         "cooling_down": cooling_down,
+        "deferred": deferred,
         "throttled": throttled,
         "errors": errors,
         "zfs_alerts": zfs_alerts,
