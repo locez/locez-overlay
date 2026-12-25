@@ -88,18 +88,13 @@ src_unpack() {
 	use arm64 && unpacker "${DISTDIR}/denial-${PV}-1-aarch64.pkg.tar.zst"
 }
 
-src_configure() {
-	local myfeatures=( flutter )
-	cargo_src_configure
-}
-
 src_compile() {
-	cargo_src_compile --bin deniald --bin denialctl
+	cargo_src_compile --features flutter --bin deniald --bin denialctl
 	cargo_src_compile -p denial-portal --bin denial-portal
 }
 
 src_test() {
-	cargo_src_test --lib --bin deniald --bin denialctl
+	cargo_src_test --features flutter --lib --bin deniald --bin denialctl
 	cargo_src_test -p denial-portal
 }
 
