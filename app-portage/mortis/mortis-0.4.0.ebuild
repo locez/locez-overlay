@@ -27,11 +27,16 @@ LICENSE+="
 	Apache-2.0 BSD BSD-2 BZIP2 ISC MIT Unicode-3.0 ZLIB
 "
 SLOT="0"
+IUSE="test"
+RESTRICT="!test? ( test )"
 
 RDEPEND="
 	!app-portage/mortis-bin
 	app-misc/ca-certificates
 	sys-apps/portage
+"
+BDEPEND="
+	test? ( dev-vcs/git )
 "
 
 QA_FLAGS_IGNORED="usr/bin/mortis"
@@ -39,7 +44,9 @@ QA_FLAGS_IGNORED="usr/bin/mortis"
 DOCS=(
 	README.md
 	docs/ARCHITECTURE.md
+	docs/BENCHMARKS.md
 	docs/COMPATIBILITY.md
+	docs/HOOKS.md
 )
 
 src_unpack() {
@@ -98,4 +105,6 @@ src_install() {
 
 pkg_postinst() {
 	optfeature "emerge.log build timing and history queries (qlop)" app-portage/portage-utils
+	optfeature "native git repository syncing (mortis sync)" dev-vcs/git
+	optfeature "native rsync repository syncing (mortis sync)" net-misc/rsync
 }

@@ -48,4 +48,6 @@ src_install() {
 
 pkg_postinst() {
 	optfeature "emerge.log build timing and history queries (qlop)" app-portage/portage-utils
+	optfeature "native git repository syncing (mortis sync)" dev-vcs/git
+	optfeature "native rsync repository syncing (mortis sync)" net-misc/rsync
 }
