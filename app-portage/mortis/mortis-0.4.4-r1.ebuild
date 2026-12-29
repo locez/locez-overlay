@@ -58,6 +58,19 @@ src_unpack() {
 	fi
 }
 
+src_configure() {
+	# Work around rust-lang/rust#165741 (LLVM 23.1 SelectionDAG::Combine SIGILL
+	# on AVX-512 when compiling RustCrypto elliptic-curve crates; fixed in 1.100.0).
+	if use amd64 && [[ -n ${RUST_SLOT} ]] && ver_test "${RUST_SLOT}" -lt 1.100.0 &&
+		[[ ${RUSTFLAGS:-} =~ (native|znver[45]|x86-64-v4|avx512) ]]
+	then
+		einfo "Workaround rust-lang/rust#165741 (rustc ${RUST_SLOT}): appending -C target-feature=-avx512f to RUSTFLAGS"
+		export RUSTFLAGS+=" -C target-feature=-avx512f"
+	fi
+
+	cargo_src_configure
+}
+
 src_compile() {
 	cargo_src_compile -p mortis --bin mortis
 
