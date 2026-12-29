@@ -71,24 +71,11 @@ src_compile() {
 }
 
 src_test() {
-	# Unexport outer Portage configuration variables from child processes while
-	# keeping shell variables intact for eclass helpers (e.g. `usex debug`).
-	# Otherwise mortis's probe tests inherit the host Portage config (including
-	# host CHOST/ARCH on arm64) instead of their isolated
-	# PORTAGE_OVERRIDE_EPREFIX fixtures.
+	# startup_tests.rs calls SolverEngine::new(cfg).load_data() without
+	# .with_host_env(false), so an exported host PORTAGE_REPOSITORIES pulls
+	# in ::gentoo's app-text/delta and makes bare "delta" ambiguous.
 	(
-		local unexport_vars=(
-			ABI ACCEPT_KEYWORDS ACCEPT_LICENSE ACCEPT_PROPERTIES ACCEPT_RESTRICT
-			ALLOW_TEST ARCH BINPKG_FORMAT BINPKG_GPG_VERIFY_GPG_HOME BROOT
-			CBUILD CHOST COLLISION_IGNORE CONFIG_PROTECT CONFIG_PROTECT_MASK
-			DEFAULT_ABI DISTDIR ELIBC EMERGE_DEFAULT_OPTS EPREFIX EROOT ESYSROOT
-			FEATURES GENTOO_MIRRORS INSTALL_MASK KERNEL MULTILIB_ABIS NOCONFMEM
-			PKG_INSTALL_MASK PKGDIR PORTAGE_ACTUAL_DISTDIR PORTAGE_BINHOST
-			PORTAGE_CONFIGROOT PORTAGE_GPG_DIR PORTAGE_OVERRIDE_EPREFIX
-			PORTAGE_REPOSITORIES PORTAGE_RSYNC_EXTRA_OPTS PORTAGE_TMPDIR
-			PORTAGE_XATTR_EXCLUDE PORTDIR PORTDIR_OVERLAY
-			ROOT SYSROOT USE USERLAND
-		)
+		local unexport_vars=( PORTAGE_REPOSITORIES )
 		export -n "${unexport_vars[@]}"
 		cargo_src_test --workspace
 	) || die
