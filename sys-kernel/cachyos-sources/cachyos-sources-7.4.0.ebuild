@@ -56,7 +56,7 @@ S="${WORKDIR}/linux-${KV_FULL}"
 LICENSE="GPL-2"
 KEYWORDS="~amd64"
 IUSE="+bore prjc rt thin zfs"
-# Stable OpenZFS 2.4.4 and zfs-kmod 2.3.9 only support Linux through 7.2.
+# OpenZFS in Gentoo (stable 2.4.4 / ~arch 2.4.5) does not support Linux 7.4 yet.
 REQUIRED_USE="
 	?? ( bore prjc )
 	!zfs
@@ -73,15 +73,19 @@ apply_gentoo_genpatches() {
 	# published after a series' first release, and the CachyOS tarball already
 	# is that point release, so those patches are dropped. A series' first
 	# release (such as 7.4.0) ships no update patch at all, so a missing
-	# ${PV} patch is only acceptable when no 10xx patch exists either.
+	# ${PV} patch is only acceptable on *.0 releases when no 10xx patch exists.
 	local series_patch point_release_patch
 	point_release_patch=$(find "${WORKDIR}" -maxdepth 1 -type f \
 		-name "10*linux-${PV}.patch" -print -quit) || die
 	series_patch=$(find "${WORKDIR}" -maxdepth 1 -type f \
 		-name '10*linux*patch' -print -quit) || die
 
-	if [[ -z ${point_release_patch} && -n ${series_patch} ]]; then
-		die "genpatches-${CACHYOS_SERIES}-${K_GENPATCHES_VER} is based on $(basename "${series_patch}"), not Linux ${PV}"
+	if [[ -z ${point_release_patch} ]]; then
+		if [[ -n ${series_patch} ]]; then
+			die "genpatches-${CACHYOS_SERIES}-${K_GENPATCHES_VER} is based on $(basename "${series_patch}"), not Linux ${PV}"
+		elif [[ ${PV} != *.0 ]]; then
+			die "genpatches-${CACHYOS_SERIES}-${K_GENPATCHES_VER} is missing linux-${PV}.patch"
+		fi
 	fi
 
 	find "${WORKDIR}" -maxdepth 1 -type f -name '10*linux*patch' -delete ||
