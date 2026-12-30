@@ -160,7 +160,7 @@ build = { mode = "emerge-bin", use = ["bwrap"] }
 ```
 
 Field quick reference (only these top-level keys are allowed under `[packages."<cat>/<pn>"]`):
-- `detect`: `{ type = "nvchecker", ... }`, `{ type = "wechat-head" }`, or `{ type = "none" }`.
+- `detect`: `{ type = "nvchecker", ... }`, `{ type = "github-release", github = "owner/repo", ... }` (Release/asset-verified GitHub API detector), `{ type = "wechat-head" }`, or `{ type = "none" }`.
 - `strategy`: String (`"pypi"`) or inline table (`{ type = "<key>", ... }`) matching a registered key in `STRATEGIES`. Strategy-specific options live inside the `strategy` table:
   - `github-release`: requires `url_template` and `dist_template` (`{ver}`, `{tag_ver}`, `{pn}` placeholders); optional `tag_ver_strip_prefix`, `extra_dists` (list of `{ url_template, dist_template }`), and `preserve_dists` (globs of static `Manifest` `DIST` entries to keep untouched across bumps).
   - `go-vendor`: optional `build_target` (builds & uploads `${P}-deps.tar.xz` to `overlay.distfiles_repo` under tag `${CATEGORY}-${PN}-${PV}`).

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 
-from ..common import BumpError, download_file, http_get_text, run
+from ..common import BumpError, download_file, get_local_version, gh_api_json, http_get_text, run, version_key
+from ..schema import AutomationConfig, PackageSpec
 from .base import BumpContext, commit_ebuild_bump, require_latest_ebuild
 
 CIDER_POOL_URL = "https://repo.cider.sh/apt/pool/main/"
@@ -61,6 +63,74 @@ def bump_pypi(ctx: BumpContext) -> None:
     if not distname.startswith((f"{pypi_pkg}-", f"{pypi_norm}-")):
         raise BumpError(f"Unexpected PyPI sdist filename: {distname}")
     _replace_single_ebuild(ctx, [(distname, sdist["url"])])
+
+
+def detect_github_release_update(cfg: AutomationConfig, spec: PackageSpec) -> tuple[str, str] | None:
+    """Detect the newest GitHub Release matching tag filters and required release assets."""
+    local_ver = get_local_version(cfg.repo_root, spec.pkg, spec.strategy)
+    if not local_ver:
+        return None
+
+    detect = spec.detect
+    repo = str(detect.get("github", "")).strip()
+    if not repo or "/" not in repo:
+        raise BumpError(f"{spec.pkg}: github-release detect requires detect.github = 'owner/repo'")
+
+    include_prereleases = bool(detect.get("include_prereleases", False))
+    include_regex = str(detect.get("include_regex", "")).strip()
+    prefix = str(detect.get("prefix", ""))
+    from_pattern = str(detect.get("from_pattern", ""))
+    to_pattern = str(detect.get("to_pattern", ""))
+    required_assets = tuple(str(a) for a in detect.get("required_assets", ()))
+    per_page = int(detect.get("per_page", 30))
+    strip_prefix = str(spec.strategy_opts.get("tag_ver_strip_prefix", ""))
+
+    releases = gh_api_json(f"repos/{repo}/releases?per_page={per_page}")
+    if not isinstance(releases, list):
+        raise BumpError(f"{spec.pkg}: unexpected GitHub releases payload for {repo}")
+
+    candidates: list[str] = []
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        if rel.get("prerelease") and not include_prereleases:
+            continue
+        tag = str(rel.get("tag_name") or "").strip()
+        if not tag:
+            continue
+        if include_regex and not re.search(include_regex, tag):
+            continue
+        if prefix:
+            if not tag.startswith(prefix):
+                continue
+            ver = tag[len(prefix) :]
+        else:
+            ver = tag
+        if from_pattern:
+            ver = re.sub(from_pattern, to_pattern, ver)
+        if not ver:
+            continue
+
+        if required_assets:
+            asset_names = {
+                str(a.get("name", ""))
+                for a in (rel.get("assets") or ())
+                if isinstance(a, dict)
+            }
+            tag_ver = ver[len(strip_prefix) :] if strip_prefix and ver.startswith(strip_prefix) else ver
+            fmt = {"tag": tag, "ver": ver, "tag_ver": tag_ver, "pn": spec.pn}
+            if any(tmpl.format(**fmt) not in asset_names for tmpl in required_assets):
+                continue
+
+        candidates.append(ver)
+
+    if not candidates:
+        raise BumpError(f"{spec.pkg}: no matching GitHub release with required assets found in {repo}")
+
+    best_ver = max(candidates, key=version_key)
+    if version_key(best_ver) > version_key(local_ver):
+        return (local_ver, best_ver)
+    return None
 
 
 def bump_github_release(ctx: BumpContext) -> None:

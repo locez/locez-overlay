@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +14,7 @@ Cadence = Literal["daily", "weekly"]
 CooldownMode = Literal["latest", "snapshot"]
 RetentionType = Literal["replace", "keep-latest"]
 RetentionGuard = Literal["none", "keep-last-zfs-compatible"]
-DetectType = Literal["none", "nvchecker", "wechat-head"]
+DetectType = Literal["none", "nvchecker", "wechat-head", "github-release"]
 
 VALID_BUILD_MODES: frozenset[str] = frozenset({"emerge-full", "emerge-bin", "kernel-sources", "dep-resolve"})
 VALID_ARCHES: frozenset[str] = frozenset({"x64", "arm64"})
@@ -22,7 +23,7 @@ VALID_CADENCES: frozenset[str] = frozenset({"daily", "weekly"})
 VALID_COOLDOWN_MODES: frozenset[str] = frozenset({"latest", "snapshot"})
 VALID_RETENTION_TYPES: frozenset[str] = frozenset({"replace", "keep-latest"})
 VALID_RETENTION_GUARDS: frozenset[str] = frozenset({"none", "keep-last-zfs-compatible"})
-VALID_DETECT_TYPES: frozenset[str] = frozenset({"none", "nvchecker", "wechat-head"})
+VALID_DETECT_TYPES: frozenset[str] = frozenset({"none", "nvchecker", "wechat-head", "github-release"})
 VALID_TELEGRAM_EVENTS: frozenset[str] = frozenset({"failed", "ai_draft_pr", "zfs_unlocked", "health_alert", "merged"})
 VALID_AI_TRIGGERS: frozenset[str] = frozenset(
     {"autobump", "autobump-arm64", "python-compat", "weekly-live", "weekly-health", "manual"}
@@ -411,6 +412,29 @@ def load_config(repo_root: Path | None = None) -> AutomationConfig:
         dtype = detect.get("type", "none")
         if dtype not in VALID_DETECT_TYPES:
             raise ConfigError(f"{pkg}: invalid detect.type '{dtype}'")
+        if dtype == "github-release":
+            repo = detect.get("github")
+            if not isinstance(repo, str) or "/" not in repo.strip():
+                raise ConfigError(f"{pkg}: detect.type='github-release' requires detect.github = 'owner/repo'")
+            if "include_prereleases" in detect and not isinstance(detect["include_prereleases"], bool):
+                raise ConfigError(f"{pkg}: detect.include_prereleases must be a boolean")
+            if "per_page" in detect:
+                pp = detect["per_page"]
+                if isinstance(pp, bool) or not isinstance(pp, int) or not (1 <= pp <= 100):
+                    raise ConfigError(f"{pkg}: detect.per_page must be an integer between 1 and 100")
+            if "required_assets" in detect:
+                ra = detect["required_assets"]
+                if not isinstance(ra, list | tuple) or not all(isinstance(a, str) and a.strip() for a in ra):
+                    raise ConfigError(f"{pkg}: detect.required_assets must be a list of non-empty asset templates")
+            for rx_key in ("include_regex", "from_pattern"):
+                if rx_key in detect:
+                    rx_val = detect[rx_key]
+                    if not isinstance(rx_val, str):
+                        raise ConfigError(f"{pkg}: detect.{rx_key} must be a regex string")
+                    try:
+                        re.compile(rx_val)
+                    except re.error as exc:
+                        raise ConfigError(f"{pkg}: invalid detect.{rx_key} regex: {exc}") from exc
         strategy, strategy_opts = _parse_strategy_spec(pkg, pdata.get("strategy", ""))
         policy = pdata.get("policy", "pr-only")
         if policy not in VALID_POLICIES:

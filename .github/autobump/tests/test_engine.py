@@ -69,7 +69,7 @@ from engine.plugins.antigravity import bump_antigravity_cli
 from engine.plugins.base import BumpContext
 from engine.plugins.cn_apps import WPS_SECURITY_KEY, bump_dingtalk, sign_wps_url
 from engine.plugins.rust import parse_crates_from_ebuild
-from engine.plugins.simple import bump_github_release, bump_pypi
+from engine.plugins.simple import bump_github_release, bump_pypi, detect_github_release_update
 from engine.plugins.tencent import QQ_SIGN_API_URL, bump_qqmusic, detect_wechat_update, sign_tencent_qq_url
 from engine.python_compat import (
     compute_target_compat,
@@ -938,6 +938,7 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
         )
         self.assertIsNotNone(PLUGINS["kernel-cachyos"].local_version)
         self.assertEqual(PLUGINS["wechat"].detect_type, "wechat-head")
+        self.assertEqual(PLUGINS["github-release"].detect_type, "github-release")
         self.assertEqual(PLUGINS["kernel-xanmod"].guard_type, "keep-last-zfs-compatible")
 
         # Shared smoke helper changes must map back to dependent packages
@@ -2154,6 +2155,94 @@ class TestGuardrailsContextAndNotify(unittest.TestCase):
             with patch("engine.plugins.tencent.http_head", return_value={}):
                 with self.assertRaises(BumpError):
                     detect_wechat_update(dt_cfg, wc_spec)
+
+    def test_detect_github_release_asset_filter_and_cooldown_migration(self) -> None:
+        import datetime
+        from unittest.mock import patch
+
+        base_cfg = load_config(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir = root / "sci-ml" / "demo"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "demo-0_pre13504.ebuild").write_text("EAPI=8\n", encoding="utf-8")
+
+            spec = PackageSpec(
+                pkg="sci-ml/demo",
+                detect={
+                    "type": "github-release",
+                    "github": "org/demo",
+                    "include_prereleases": True,
+                    "include_regex": "^b[0-9]+$",
+                    "from_pattern": "^b([0-9]+)$",
+                    "to_pattern": r"0_pre\1",
+                    "required_assets": ["demo-{tag}-ui.tar.gz"],
+                },
+                strategy="github-release",
+                strategy_opts={"tag_ver_strip_prefix": "0_pre"},
+                cadence="weekly",
+                min_age_days=7,
+                cooldown_mode="snapshot",
+            )
+            cfg = AutomationConfig(
+                repo_root=root,
+                overlay=base_cfg.overlay,
+                build=base_cfg.build,
+                notify=base_cfg.notify,
+                ai_repair=base_cfg.ai_repair,
+                packages={"sci-ml/demo": spec},
+                detect=DetectDefaults(default_min_age_days=7),
+            )
+            fake_releases = [
+                {"tag_name": "v1.2.0", "draft": False, "prerelease": False, "assets": []},
+                {"tag_name": "b13811", "draft": True, "prerelease": True, "assets": [{"name": "demo-b13811-ui.tar.gz"}]},
+                {"tag_name": "b13810", "draft": False, "prerelease": True, "assets": [{"name": "other.tar.gz"}]},
+                {"tag_name": "b13809", "draft": False, "prerelease": True, "assets": [{"name": "demo-b13809-ui.tar.gz"}]},
+                {"tag_name": "b13808", "draft": False, "prerelease": True, "assets": [{"name": "demo-b13808-ui.tar.gz"}]},
+            ]
+            with patch("engine.plugins.simple.gh_api_json", return_value=fake_releases):
+                self.assertEqual(detect_github_release_update(cfg, spec), ("0_pre13504", "0_pre13809"))
+
+            # Switching detect.type from legacy nvchecker to github-release must discard poisoned snapshots
+            state_file = root / "cooldown-state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "updated_at": "2026-12-28T02:00:00Z",
+                        "seen": {"sci-ml/demo": {"versions": {"0_pre13564": "2026-12-21T02:00:00Z"}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            day0 = datetime.datetime(2026, 12, 30, 2, 0, 0, tzinfo=datetime.timezone.utc)
+            with patch("engine.plugins.simple.gh_api_json", return_value=fake_releases):
+                # Mid-week (skip_weekly=True) must NOT falsely wake on poisoned legacy nvchecker snapshot
+                mid = detect_updates(cfg, skip_weekly=True, cooldown_state_file=state_file, now=day0)
+                self.assertEqual(mid["updates"], [])
+                # Active run replaces poisoned legacy snapshot with asset-verified github-release candidate
+                res = detect_updates(cfg, only_pkg="sci-ml/demo", cooldown_state_file=state_file, now=day0)
+                self.assertEqual(res["updates"], [])
+                self.assertEqual([(c["pkg"], c["upstream_ver"]) for c in res["cooling_down"]], [("sci-ml/demo", "0_pre13809")])
+                saved = load_cooldown_state(state_file)["seen"]["sci-ml/demo"]
+                self.assertEqual(saved["detect_type"], "github-release")
+                self.assertEqual(set(saved["versions"]), {"0_pre13809"})
+
+                # 7 days later, 0_pre13809 matures and releases cleanly even with skip_weekly=True
+                day7 = day0 + datetime.timedelta(days=7)
+                res7 = detect_updates(cfg, skip_weekly=True, cooldown_state_file=state_file, now=day7)
+                self.assertEqual([(u["pkg"], u["upstream_ver"]) for u in res7["updates"]], [("sci-ml/demo", "0_pre13809")])
+
+            # Invalid github-release detect config is rejected by schema loader
+            bad_root = root / "bad-overlay"
+            (bad_root / "metadata").mkdir(parents=True)
+            (bad_root / "metadata" / "autobump.toml").write_text(
+                '[overlay]\nname = "demo"\n\n[packages."cat/pkg"]\n'
+                'detect = { type = "github-release", github = "badrepo" }\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(bad_root)
 
     def test_cli_config_info_and_live_packages(self) -> None:
         info = json.loads(

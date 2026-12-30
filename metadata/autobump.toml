@@ -323,7 +323,7 @@ policy = "auto-merge"
 build = { mode = "emerge-bin" }
 
 [packages."sci-ml/llama-cpp"]
-detect = { type = "nvchecker", source = "github", github = "ggml-org/llama.cpp", use_max_tag = true, include_regex = "b[0-9]+", from_pattern = "^b([0-9]+)$", to_pattern = "0_pre\\1" }
+detect = { type = "github-release", github = "ggml-org/llama.cpp", include_prereleases = true, include_regex = "^b[0-9]+$", from_pattern = "^b([0-9]+)$", to_pattern = "0_pre\\1", required_assets = ["llama-{tag}-ui.tar.gz"] }
 strategy = { type = "github-release", tag_ver_strip_prefix = "0_pre", url_template = "https://github.com/ggml-org/llama.cpp/archive/refs/tags/b{tag_ver}.tar.gz", dist_template = "llama-cpp-{ver}.tar.gz", extra_dists = [{ url_template = "https://github.com/ggml-org/llama.cpp/releases/download/b{tag_ver}/llama-b{tag_ver}-ui.tar.gz", dist_template = "llama-cpp-{ver}-ui.tar.gz" }], preserve_dists = ["ggml-org_models_tinyllamas_*.gguf"] }
 cadence = "weekly"
 cooldown_mode = "snapshot"

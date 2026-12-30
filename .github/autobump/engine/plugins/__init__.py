@@ -16,7 +16,7 @@ from .go_vendor import bump_go_vendor
 from .kernel import bump_cachyos, bump_xanmod, check_zfs_unlock_alerts, get_cachyos_local_version
 from .proton import bump_dwproton, bump_proton_ge
 from .rust import bump_rust_crates, bump_rust_vendor
-from .simple import bump_cider, bump_github_release, bump_pypi
+from .simple import bump_cider, bump_github_release, bump_pypi, detect_github_release_update
 from .tencent import bump_qqmusic, bump_tencent_qq, bump_wechat, detect_wechat_update
 from .zig import bump_zig_vendor
 
@@ -34,7 +34,12 @@ __all__ = [
 
 PLUGINS: dict[str, StrategyPlugin] = {
     "pypi": StrategyPlugin(bump=bump_pypi, supports_pinned_target=True),
-    "github-release": StrategyPlugin(bump=bump_github_release, supports_pinned_target=True),
+    "github-release": StrategyPlugin(
+        bump=bump_github_release,
+        detect_type="github-release",
+        detect=detect_github_release_update,
+        supports_pinned_target=True,
+    ),
     "antigravity-cli": StrategyPlugin(bump=bump_antigravity_cli),
     "cider": StrategyPlugin(bump=bump_cider, supports_pinned_target=True),
     "proton-ge": StrategyPlugin(bump=bump_proton_ge, supports_pinned_target=True),

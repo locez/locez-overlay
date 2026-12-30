@@ -14,7 +14,7 @@ from typing import Any
 from .common import BumpError, get_local_version, run, version_key
 from .notify import fetch_open_failure_issues, parse_issue_meta
 from .plugins import run_custom_detect, run_guard_alerts, strategy_supports_pinned_target
-from .schema import AutomationConfig, generate_nvchecker_toml
+from .schema import AutomationConfig, PackageSpec, generate_nvchecker_toml
 
 _NV_LOG_ERR_RE = re.compile(r"^\[E\s+[^\]]+\]\s+([a-z0-9_-]+/[a-zA-Z0-9_+-]+):\s+(.+)$")
 _COOLDOWN_STATE_VERSION = 1
@@ -70,7 +70,11 @@ def _load_valid_cooldown_state(path: Path | None) -> dict[str, Any] | None:
                 if isinstance(ver, str) and ver and first_seen is not None:
                     clean_vers[ver] = _format_utc(first_seen)
             if clean_vers:
-                cleaned[pkg] = {"versions": clean_vers}
+                snap_entry: dict[str, Any] = {"versions": clean_vers}
+                dtype = entry.get("detect_type")
+                if isinstance(dtype, str) and dtype:
+                    snap_entry["detect_type"] = dtype
+                cleaned[pkg] = snap_entry
             continue
         ver = entry.get("version")
         first_seen = _parse_utc(entry.get("first_seen_at"))
@@ -139,6 +143,14 @@ def _extract_snapshot_versions(entry: dict[str, Any] | None, now_dt: datetime.da
     return out
 
 
+def _snapshot_detect_type_matches(entry: dict[str, Any] | None, spec: PackageSpec) -> bool:
+    if not isinstance(entry, dict) or not isinstance(entry.get("versions"), dict):
+        return True
+    saved_dtype = entry.get("detect_type")
+    prev_dtype = saved_dtype if isinstance(saved_dtype, str) and saved_dtype else "nvchecker"
+    return prev_dtype == str(spec.detect.get("type", "none"))
+
+
 def _is_mature_in_state(
     cfg: AutomationConfig,
     pkg: str,
@@ -149,6 +161,8 @@ def _is_mature_in_state(
     if not isinstance(entry, dict):
         return False
     spec = cfg.get_package(pkg)
+    if not _snapshot_detect_type_matches(entry, spec):
+        return False
     min_age = cfg.effective_min_age_days(pkg)
     local_ver = get_local_version(cfg.repo_root, pkg, spec.strategy)
     raw_versions = entry.get("versions")
@@ -223,9 +237,10 @@ def apply_cooldown_filter(
                     f"{pkg}: cooldown_mode='snapshot' requires a pinned-target strategy, "
                     f"but strategy '{spec.strategy}' fetches live upstream latest"
                 )
+            cur_entry = seen.get(pkg) if _snapshot_detect_type_matches(seen.get(pkg), spec) else None
             versions = {
                 ver: dt
-                for ver, dt in _extract_snapshot_versions(seen.get(pkg), now_dt).items()
+                for ver, dt in _extract_snapshot_versions(cur_entry, now_dt).items()
                 if version_key(ver) > version_key(local_ver)
             }
             has_immature = any((now_dt - dt).total_seconds() < min_age_days * 86400 for dt in versions.values())
@@ -238,9 +253,10 @@ def apply_cooldown_filter(
                 versions = {v: versions[v] for v in keep}
 
             seen[pkg] = {
+                "detect_type": str(spec.detect.get("type", "none")),
                 "versions": {
                     v: _format_utc(versions[v]) for v in sorted(versions, key=version_key)
-                }
+                },
             }
             mature = [
                 ver for ver, dt in versions.items() if (now_dt - dt).total_seconds() >= min_age_days * 86400
@@ -397,7 +413,9 @@ def filter_dependency_updates(
             if ignore_cooldown or min_age_days <= 0 or cooldown_state is None:
                 can_catch_up = True
             elif spec.cooldown_mode == "snapshot":
-                snap_versions = _extract_snapshot_versions(cooldown_state.get("seen", {}).get(pkg), now_dt)
+                raw_dep_entry = cooldown_state.get("seen", {}).get(pkg)
+                dep_entry = raw_dep_entry if _snapshot_detect_type_matches(raw_dep_entry, spec) else None
+                snap_versions = _extract_snapshot_versions(dep_entry, now_dt)
                 cap_dt = snap_versions.get(cap_ver)
                 if cap_dt is not None and (now_dt - cap_dt).total_seconds() >= min_age_days * 86400:
                     can_catch_up = True
