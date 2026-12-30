@@ -5,14 +5,14 @@ EAPI=8
 
 ETYPE="sources"
 K_WANT_GENPATCHES="base extras"
-K_GENPATCHES_VER="10"
+K_GENPATCHES_VER="1"
 K_SECURITY_UNSUPPORTED="1"
 
 inherit check-reqs kernel-2
 detect_version
 detect_arch
 
-CACHYOS_RELEASE="1"
+CACHYOS_RELEASE="5"
 CACHYOS_SERIES="${KV_MAJOR}.${KV_MINOR}"
 CACHYOS_SRC="cachyos-${PV}-${CACHYOS_RELEASE}"
 CACHYOS_PATCH_URI="https://raw.githubusercontent.com/CachyOS/kernel-patches/master/${CACHYOS_SERIES}"
@@ -40,7 +40,7 @@ SRC_URI="
 	)
 	${CACHYOS_PATCH_URI}/misc/0001-acpi-call.patch
 		-> ${P}-0001-acpi-call.patch
-	${CACHYOS_PATCH_URI}/misc/0001-aufs-7.3-merge-v20260914.patch
+	${CACHYOS_PATCH_URI}/misc/0001-aufs-7.4-merge-v20260914.patch
 		-> ${P}-0001-aufs.patch
 	${CACHYOS_PATCH_URI}/misc/0001-handheld.patch
 		-> ${P}-0001-handheld.patch
@@ -56,7 +56,7 @@ S="${WORKDIR}/linux-${KV_FULL}"
 LICENSE="GPL-2"
 KEYWORDS="~amd64"
 IUSE="+bore prjc rt thin zfs"
-# Stable OpenZFS 2.4.4 and zfs-kmod 2.3.9 only support Linux through 7.2.
+# OpenZFS in Gentoo (stable 2.4.4 / ~arch 2.4.5) does not support Linux 7.4 yet.
 REQUIRED_USE="
 	?? ( bore prjc )
 	!zfs
@@ -69,11 +69,24 @@ RDEPEND="
 "
 
 apply_gentoo_genpatches() {
-	local version_patch
-	version_patch=$(find "${WORKDIR}" -maxdepth 1 -type f \
+	# genpatches ships one 10xx Linux update patch per stable point release
+	# published after a series' first release, and the CachyOS tarball already
+	# is that point release, so those patches are dropped. A series' first
+	# release (such as 7.4.0) ships no update patch at all, so a missing
+	# ${PV} patch is only acceptable on *.0 releases when no 10xx patch exists.
+	local series_patch point_release_patch
+	point_release_patch=$(find "${WORKDIR}" -maxdepth 1 -type f \
 		-name "10*linux-${PV}.patch" -print -quit) || die
-	[[ -n ${version_patch} ]] ||
-		die "genpatches-${CACHYOS_SERIES}-${K_GENPATCHES_VER} is missing linux-${PV}.patch"
+	series_patch=$(find "${WORKDIR}" -maxdepth 1 -type f \
+		-name '10*linux*patch' -print -quit) || die
+
+	if [[ -z ${point_release_patch} ]]; then
+		if [[ -n ${series_patch} ]]; then
+			die "genpatches-${CACHYOS_SERIES}-${K_GENPATCHES_VER} is based on $(basename "${series_patch}"), not Linux ${PV}"
+		elif [[ ${PV} != *.0 ]]; then
+			die "genpatches-${CACHYOS_SERIES}-${K_GENPATCHES_VER} is missing linux-${PV}.patch"
+		fi
+	fi
 
 	find "${WORKDIR}" -maxdepth 1 -type f -name '10*linux*patch' -delete ||
 		die "Failed to delete vanilla Linux update patches from genpatches"
@@ -91,10 +104,6 @@ apply_cachyos_patches() {
 	if use bore; then
 		cachyos_patches+=( "${DISTDIR}/${P}-0001-bore-cachy.patch" )
 	elif use prjc; then
-		# Linux 7.3.8 moved the fair-parameter comparison out of
-		# __sched_setscheduler() into fair_params_changed(), so restore
-		# the preimage CachyOS' scheduler patch expects.
-		eapply "${FILESDIR}/${PN}-7.3.8-prjc-fair-params-adapt.patch"
 		cachyos_patches+=( "${DISTDIR}/${P}-0001-prjc-cachy.patch" )
 	fi
 
