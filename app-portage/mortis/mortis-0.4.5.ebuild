@@ -84,14 +84,7 @@ src_compile() {
 }
 
 src_test() {
-	# startup_tests.rs calls SolverEngine::new(cfg).load_data() without
-	# .with_host_env(false), so an exported host PORTAGE_REPOSITORIES pulls
-	# in ::gentoo's app-text/delta and makes bare "delta" ambiguous.
-	(
-		local unexport_vars=( PORTAGE_REPOSITORIES )
-		export -n "${unexport_vars[@]}"
-		cargo_src_test --workspace
-	) || die
+	cargo_src_test --workspace
 }
 
 src_install() {
